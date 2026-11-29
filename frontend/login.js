@@ -21,7 +21,7 @@ if (localStorage.getItem("wasteless_user") || sessionStorage.getItem("wasteless_
 // default inputs. If the backend isn't running, the numbers stay "–"; the login still works.
 const SIMULATE_URL = LOGIN_URL.replace("/api/login", "/api/simulate");
 const DEFAULT_SIM_INPUTS = {
-  region_profile: "sub_saharan_rural_clinic", vaccine_type: "BCG", doses_per_vial: 20,
+  vaccine_type: "BCG", doses_per_vial: 20,
   num_clinics: 100, daily_expected_patients: 35, expiry_hours: 6, cost_per_vial_usd: 4.5
 };
 
@@ -162,12 +162,12 @@ async function postToBackend(url, body) {
 async function logIn(email, password, remember) {
   // Old demo mode: no backend, any email works
   if (!USE_BACKEND_LOGIN) {
-    saveUser({ name: nameFromEmail(email), email, clinic: "Rural Clinic · Sub-Saharan Africa" }, remember);
+    saveUser({ name: nameFromEmail(email), email, clinic: "Practice Hospital A" }, remember);
     return;
   }
 
   // Lock both buttons while we wait, so nobody double-clicks
-  const buttons = document.querySelectorAll("#login-form button[type=submit], #demo-btn");
+  const buttons = document.querySelectorAll("#login-form button[type=submit], .demo-btn");
   const submit = document.querySelector("#login-form button[type=submit]");
   buttons.forEach(b => (b.disabled = true));
   submit.textContent = "Logging in…";
@@ -190,10 +190,11 @@ form.addEventListener("submit", event => {
 });
 
 
-// ---------- 6. One-click demo account (for judges) ----------
-document.querySelector("#demo-btn").addEventListener("click", () => {
-  logIn(DEMO_EMAIL, DEMO_PASSWORD, false);
-});
+// ---------- 6. One-click demo accounts (for judges) ----------
+// One button per practice hospital: each logs in as that hospital's demo nurse
+document.querySelectorAll(".demo-btn").forEach(button => button.addEventListener("click", () => {
+  logIn(button.dataset.email || DEMO_EMAIL, DEMO_PASSWORD, false);
+}));
 
 
 // ---------- 7. Activate your account (first sign-in) ----------
