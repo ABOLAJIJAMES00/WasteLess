@@ -118,6 +118,15 @@
         <p class="muted recap-swipe">Swipe for more →</p>
       </section>
 
+      <!-- Next vaccination sessions, from the Vaccination days (filled by script.js) -->
+      <section class="card" data-page="home" id="sessions-card">
+        <div class="card-head">
+          <h2>Coming up: vaccination sessions</h2>
+          <a href="#" class="muted hd-link" id="sessions-edit">Set days →</a>
+        </div>
+        <div id="sessions-list"><p class="empty-note">Loading…</p></div>
+      </section>
+
       <div class="home-grid" data-page="home">
         <div class="card">
           <h2>Last 7 days at your hospital</h2>
@@ -201,6 +210,20 @@
         </form>
         <p class="form-msg" id="pl-msg"></p>
         <div id="plan-list"></div>
+      </section>
+
+      <!-- ========== VACCINATION DAYS (filled by script.js) ========== -->
+      <section class="card" data-page="vials" id="days-card">
+        <h2>Vaccination days</h2>
+        <p class="muted plan-intro">Tick the days your hospital gives each vaccine. Stock warnings, today's plan and open-vial advice then count only those days.</p>
+        <div id="days-list"></div>
+        <form id="days-add" class="inline-form days-add">
+          <label>Add a vaccine
+            <input type="text" id="dy-vaccine" maxlength="100" placeholder="e.g. BCG" autocomplete="off" />
+          </label>
+          <button type="submit" class="btn btn-ghost">Add</button>
+        </form>
+        <p class="form-msg" id="dy-msg"></p>
       </section>
 
       <section class="card" data-page="vials" id="open-vial-card">
