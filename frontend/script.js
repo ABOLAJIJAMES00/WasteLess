@@ -119,7 +119,6 @@ async function getSimulation(inputs) {
 function readForm() {
   const vaccine = document.querySelector("#vaccine_type").value;
   return {
-    region_profile: document.querySelector("#region_profile").value,
     vaccine_type: vaccine,
     doses_per_vial: vaccine === "BCG" ? 20 : 10,
     num_clinics: Number(document.querySelector("#num_clinics").value),
@@ -524,10 +523,7 @@ function findVaccine(name) {
 // Fill the suggestions under the vaccine box from GET /api/vaccines
 async function loadVaccines() {
   try {
-    vaccineList = await api("/api/vaccines");
-    document.querySelector("#ov-vaccine-list").innerHTML = vaccineList.map(v =>
-      `<option value="${escapeHtml(v.name)}">${v.doses_per_vial} doses · ${limitText(v.open_limit_hours)}</option>`
-    ).join("");
+    vaccineList = await api("/api/vaccines");   // the pickers read this list when tapped
   } catch (error) {
     formMessage(error.message, "error");
   }
@@ -1123,7 +1119,7 @@ function renderStock() {
       <h2>Record a delivery</h2>
       <form id="stock-form" class="inline-form">
         <label>Vaccine (type or pick)
-          <input type="text" id="rs-vaccine" list="ov-vaccine-list" maxlength="100" placeholder="e.g. BCG" autocomplete="off" />
+          <input type="text" id="rs-vaccine" maxlength="100" placeholder="e.g. BCG" autocomplete="off" />
         </label>
         <label>Batch / lot number
           <input type="text" id="rs-lot" maxlength="50" placeholder="as printed on the box" />
@@ -1878,4 +1874,247 @@ async function loadClinicList() {
       button.disabled = false;
     }
   });
+})();
+
+
+
+// ================== 22. VACCINE PICKER (works on phones too) ==================
+// Phones don't show the browser's built-in suggestion list reliably, so we draw our own:
+// tap the box (or the ▾ arrow) to see every vaccine, type to narrow it down, tap one to pick it.
+// A name that isn't in the list can still be typed: it becomes a new vaccine, as before.
+function attachVaccinePicker(input) {
+  if (!input || input.dataset.picker) return;
+  input.dataset.picker = "1";
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-expanded", "false");
+
+  const wrap = document.createElement("span");
+  wrap.className = "vpick";
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+
+  const arrow = document.createElement("button");
+  arrow.type = "button";
+  arrow.className = "vpick-arrow";
+  arrow.tabIndex = -1;
+  arrow.setAttribute("aria-label", "Show all vaccines");
+  arrow.innerHTML = "▾";
+  wrap.appendChild(arrow);
+
+  const list = document.createElement("ul");
+  list.className = "vpick-list hidden";
+  list.setAttribute("role", "listbox");
+  wrap.appendChild(list);
+
+  let active = -1;
+  let shown = [];
+
+  function open(showAll) {
+    const typed = input.value.trim().toLowerCase();
+    const exact = vaccineList.some(v => v.name.toLowerCase() === typed);
+    shown = (showAll || !typed || exact) ? vaccineList.slice()
+          : vaccineList.filter(v => v.name.toLowerCase().includes(typed));
+    shown.sort((a, b) => a.name.localeCompare(b.name));
+    active = -1;
+    if (shown.length === 0) {
+      list.innerHTML = typed
+        ? `<li class="vpick-new">“${escapeHtml(input.value.trim())}” is new. Fill in its details below and it's saved for next time.</li>`
+        : `<li class="vpick-new">No vaccines yet. Type a name to add one.</li>`;
+    } else {
+      list.innerHTML = shown.map((v, i) => `
+        <li role="option" data-i="${i}" class="vpick-item${v.name.toLowerCase() === typed ? " chosen" : ""}">
+          <strong>${escapeHtml(v.name)}</strong>
+          <span>${v.doses_per_vial} doses · ${limitText(v.open_limit_hours)}</span>
+        </li>`).join("");
+    }
+    list.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  function close() {
+    list.classList.add("hidden");
+    input.setAttribute("aria-expanded", "false");
+  }
+
+  function choose(i) {
+    const v = shown[i];
+    if (!v) return;
+    input.value = v.name;
+    close();
+    // Let the rest of the page react exactly as if the name had been typed
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function highlight(i) {
+    const items = list.querySelectorAll(".vpick-item");
+    if (!items.length) return;
+    active = (i + items.length) % items.length;
+    items.forEach((li, n) => li.classList.toggle("active", n === active));
+    items[active].scrollIntoView({ block: "nearest" });
+  }
+
+  input.addEventListener("focus", () => open(false));
+  input.addEventListener("click", () => open(false));
+  input.addEventListener("input", event => { if (event.isTrusted) open(false); });
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("keydown", event => {
+    if (list.classList.contains("hidden") && event.key === "ArrowDown") { open(true); return; }
+    if (event.key === "ArrowDown") { event.preventDefault(); highlight(active + 1); }
+    else if (event.key === "ArrowUp") { event.preventDefault(); highlight(active - 1); }
+    else if (event.key === "Enter" && active >= 0 && !list.classList.contains("hidden")) { event.preventDefault(); choose(active); }
+    else if (event.key === "Escape") close();
+  });
+
+  // pointerdown + preventDefault keeps the keyboard/focus where it is while picking
+  list.addEventListener("pointerdown", event => event.preventDefault());
+  list.addEventListener("click", event => {
+    event.preventDefault();               // don't let the surrounding <label> refocus the box
+    event.stopPropagation();
+    const item = event.target.closest(".vpick-item");
+    if (item) choose(Number(item.dataset.i));
+  });
+  arrow.addEventListener("pointerdown", event => event.preventDefault());
+  arrow.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (list.classList.contains("hidden")) { input.focus(); open(true); } else close();
+  });
+}
+
+["#ov-vaccine", "#pl-vaccine", "#rs-vaccine"].forEach(id => attachVaccinePicker(document.querySelector(id)));
+
+
+// ================== 23. WEEKLY RECAP (Spotify-style, Home page) ==================
+// GET /api/weekly. Weeks run Monday to Sunday, so a fresh recap of last week is ready every Monday.
+// "‹ Older" and "Newer ›" step through past weeks; the newest is "This week so far".
+(function () {
+  const box = document.querySelector("#recap-stories");
+  if (!box) return;
+  if (USE_MOCK) {
+    box.innerHTML = `<p class="empty-note">Connect the backend to see your weekly recap.</p>`;
+    return;
+  }
+  const title = document.querySelector("#recap-title");
+  const dates = document.querySelector("#recap-dates");
+  const older = document.querySelector("#recap-older");
+  const newer = document.querySelector("#recap-newer");
+  const DAY = iso => new Date(iso + "T12:00:00").toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+  const MONTH_DAY = iso => new Date(iso + "T12:00:00").toLocaleDateString([], { day: "numeric", month: "short" });
+  let weeksBack = 1;
+  let firstLoad = true;
+
+  // "New" badge the first time someone opens a week's recap (per hospital, per browser)
+  function isNew(r) {
+    if (r.weeks_back !== 1) return false;
+    const key = "wasteless_recap_seen_" + (viewingClinicId() || (currentUser && currentUser.clinic_id) || "");
+    try {
+      if (localStorage.getItem(key) === r.week_start) return false;
+      localStorage.setItem(key, r.week_start);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function load() {
+    try {
+      let r = await api(`/api/weekly?weeks_back=${weeksBack}&tz_offset=${-new Date().getTimezoneOffset()}`);
+      // Brand-new hospital with nothing last week: show this week so far instead
+      if (firstLoad && weeksBack === 1 && r.doses_given + r.doses_wasted === 0) {
+        const current = await api(`/api/weekly?weeks_back=0&tz_offset=${-new Date().getTimezoneOffset()}`);
+        if (current.doses_given + current.doses_wasted > 0) { weeksBack = 0; r = current; }
+      }
+      firstLoad = false;
+      show(r);
+    } catch (error) {
+      box.innerHTML = `<p class="form-msg error">Couldn't load the weekly recap. ${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  function show(r) {
+    const label = r.is_current ? "This week so far" : r.weeks_back === 1 ? "Last week" : `Week of ${MONTH_DAY(r.week_start)}`;
+    title.innerHTML = `Your week in review: ${label}${isNew(r) ? ' <span class="recap-new">New</span>' : ""}`;
+    dates.textContent = `${DAY(r.week_start)} – ${DAY(r.week_end)}` +
+      (r.is_current ? " · still going" : r.weeks_back === 1 ? " · a new recap is ready every Monday" : "");
+    newer.disabled = r.weeks_back === 0;
+    older.disabled = !r.has_older;
+
+    if (r.doses_given + r.doses_wasted === 0) {
+      box.innerHTML = storyCard("A quiet week", r.is_current
+        ? "Nothing recorded yet this week. Doses and discards will show up here as your team records them."
+        : "No doses or discards were recorded that week.", "light", true);
+      return;
+    }
+    const cards = [];
+
+    // 1. Headline: doses given, and vs the week before
+    let line = `from ${plural(r.vials_opened, "vial")} opened`;
+    if (r.prev_doses_given) {
+      const diff = r.doses_given - r.prev_doses_given;
+      line += diff === 0 ? ", the same as the week before." : `: ${Math.abs(diff)} ${diff > 0 ? "more" : "fewer"} than the week before.`;
+    } else {
+      line += ".";
+    }
+    cards.push(storyCard(`${r.doses_given.toLocaleString()} doses given`, line, "navy", true));
+
+    // 2. Waste
+    if (r.doses_wasted === 0) {
+      cards.push(storyCard("Zero waste", "Not a single dose was thrown away. That's a perfect week.", "green"));
+    } else {
+      let change = "";
+      if (r.prev_wastage_pct != null && r.prev_wastage_pct !== r.wastage_pct) {
+        change = r.wastage_pct < r.prev_wastage_pct
+          ? ` Down from ${r.prev_wastage_pct}% the week before.`
+          : ` Up from ${r.prev_wastage_pct}% the week before.`;
+      }
+      cards.push(storyCard(`${r.wastage_pct}% wasted`,
+        `${plural(r.doses_wasted, "dose")} from opened vials ended in the bin.${change}`, "teal"));
+    }
+
+    // 3. Improving streak
+    if (r.improving_weeks >= 2) {
+      cards.push(storyCard(`${r.improving_weeks} weeks in a row`, "wastage went down every week. Keep it going!", "green"));
+    }
+
+    // 4. Top vaccine
+    if (r.top_vaccine) {
+      cards.push(storyCard(escapeHtml(r.top_vaccine), `was your top vaccine, with ${plural(r.top_vaccine_doses, "dose")} given.`, "light"));
+    }
+
+    // 5. Busiest day
+    if (r.busiest_day) {
+      cards.push(storyCard(WEEKDAY(r.busiest_day), `was your busiest day: ${plural(r.busiest_day_doses, "dose")} given.`, "navy"));
+    }
+
+    // 6. Top vaccinator
+    if (r.top_vaccinator) {
+      cards.push(storyCard(escapeHtml(r.top_vaccinator), `gave the most doses: ${r.top_vaccinator_doses.toLocaleString()}. Great work!`, "teal"));
+    }
+
+    // 7. Clean days
+    if (r.clinic_days) {
+      cards.push(storyCard(`${r.clean_days} of ${r.clinic_days}`, "working days had zero waste.", "light"));
+    }
+
+    // 8. Why
+    if (r.top_reason) {
+      cards.push(storyCard(escapeHtml(r.top_reason), `caused most of the waste (${r.top_reason_share}% of wasted doses).`, "light"));
+    }
+
+    // 9. Cost, only from recorded prices
+    if (r.cost != null) {
+      cards.push(storyCard(money(r.cost), `worth of vaccine lost${costNote(r.priced_discards, r.vials_discarded)}.`, "navy"));
+    }
+
+    box.innerHTML = cards.join("");
+  }
+
+  older.addEventListener("click", () => { weeksBack += 1; load(); });
+  newer.addEventListener("click", () => { if (weeksBack > 0) { weeksBack -= 1; load(); } });
+  document.addEventListener("click", event => {
+    if (event.target.closest('[data-tab="home"]')) load();
+  });
+  load();
 })();
