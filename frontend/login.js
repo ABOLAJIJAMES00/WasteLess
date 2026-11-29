@@ -2,8 +2,10 @@
 // USE_BACKEND_LOGIN = true  -> checks the email/password with the backend's POST /api/login
 // USE_BACKEND_LOGIN = false -> old demo mode: any email and a 4+ character password work
 const USE_BACKEND_LOGIN = true;
-const LOGIN_URL = "http://localhost:8000/api/login";
-const REGISTER_URL = "http://localhost:8000/api/register";
+// Where the backend runs: set in config.js (falls back to your laptop)
+const BACKEND = (typeof BACKEND_URL !== "undefined" ? BACKEND_URL : "http://localhost:8000").replace(/\/+$/, "");
+const LOGIN_URL = BACKEND + "/api/login";
+const ACTIVATE_URL = BACKEND + "/api/activate";
 
 // The "Try demo account" button logs in with this account (it exists in the backend's USERS)
 const DEMO_EMAIL = "demo@wasteless.org";
@@ -15,17 +17,32 @@ if (localStorage.getItem("wasteless_user") || sessionStorage.getItem("wasteless_
 }
 
 // ---------- 0. Impact numbers on the left panel ----------
-// Same sample simulation the dashboard uses, with its default settings.
-// Wrapped in try/catch: if mock-data.js is missing, the numbers stay "–"
-// but the login buttons still work (before, the whole page stopped working).
-try {
-  const sample = mockSimulate(DEFAULT_INPUTS).summary_metrics;
+// The same numbers the Impact page shows: the real optimizer (POST /api/simulate) with its
+// default inputs. If the backend isn't running, the numbers stay "–"; the login still works.
+const SIMULATE_URL = LOGIN_URL.replace("/api/login", "/api/simulate");
+const DEFAULT_SIM_INPUTS = {
+  region_profile: "sub_saharan_rural_clinic", vaccine_type: "BCG", doses_per_vial: 20,
+  num_clinics: 100, daily_expected_patients: 35, expiry_hours: 6, cost_per_vial_usd: 4.5
+};
+
+function showImpact(metrics) {
   document.querySelector("#stat-wastage").textContent =
-    (sample.baseline_wastage_pct - sample.optimized_wastage_pct).toFixed(1) + " pts";
-  document.querySelector("#stat-doses").textContent = sample.doses_saved.toLocaleString();
-  document.querySelector("#stat-savings").textContent = "$" + Math.round(sample.procurement_savings_usd).toLocaleString();
-} catch (error) {
-  console.warn("Sample numbers not shown:", error);
+    (metrics.baseline_wastage_pct - metrics.optimized_wastage_pct).toFixed(1) + " pts";
+  document.querySelector("#stat-doses").textContent = metrics.doses_saved.toLocaleString();
+  document.querySelector("#stat-savings").textContent = "$" + Math.round(metrics.procurement_savings_usd).toLocaleString();
+}
+
+if (USE_BACKEND_LOGIN) {
+  fetch(SIMULATE_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(DEFAULT_SIM_INPUTS)
+  })
+    .then(response => (response.ok ? response.json() : null))
+    .then(data => { if (data) showImpact(data.summary_metrics); })
+    .catch(error => console.warn("Impact numbers not shown (backend not reachable):", error));
+} else if (typeof mockSimulate === "function") {
+  showImpact(mockSimulate(DEFAULT_INPUTS).summary_metrics);   // old demo mode, no backend
 }
 
 const form = document.querySelector("#login-form");
@@ -179,15 +196,15 @@ document.querySelector("#demo-btn").addEventListener("click", () => {
 });
 
 
-// ---------- 7. Create an account ----------
+// ---------- 7. Activate your account (first sign-in) ----------
+// Only staff a manager has pre-registered can do this: staff ID + one-time activation code.
 const loginView = document.querySelector("#login-view");
 const signupView = document.querySelector("#signup-view");
 const signupForm = document.querySelector("#signup-form");
 const su = {
-  name: document.querySelector("#su-name"),
-  email: document.querySelector("#su-email"),
   staff: document.querySelector("#su-staff"),
   code: document.querySelector("#su-code"),
+  email: document.querySelector("#su-email"),
   password: document.querySelector("#su-password"),
   confirm: document.querySelector("#su-confirm")
 };
@@ -197,7 +214,7 @@ document.querySelector("#show-signup").addEventListener("click", event => {
   event.preventDefault();
   loginView.classList.add("hidden");
   signupView.classList.remove("hidden");
-  su.name.focus();
+  su.staff.focus();
 });
 document.querySelector("#show-login").addEventListener("click", event => {
   event.preventDefault();
@@ -211,12 +228,9 @@ Object.values(su).forEach(input => input.addEventListener("input", () => clearEr
 function validateSignup() {
   let ok = true;
   const fail = (input, message) => { showError(input, message); ok = false; };
-
-  if (su.name.value.trim().length < 2) fail(su.name, "Please enter your full name.");
+  if (su.staff.value.trim().length < 2) fail(su.staff, "Enter the staff ID your manager gave you.");
+  if (su.code.value.trim().length < 4) fail(su.code, "Enter your activation code.");
   if (!/^\S+@\S+\.\S+$/.test(su.email.value.trim())) fail(su.email, "Please enter a valid email.");
-  const staff = su.staff.value.trim();
-  if (staff && !/^[A-Za-z0-9-]{2,20}$/.test(staff)) fail(su.staff, "Use letters, numbers and dashes only.");
-  if (su.code.value.trim() === "") fail(su.code, "Please enter your clinic code.");
   if (su.password.value.length < 8) fail(su.password, "Password must be at least 8 characters.");
   if (su.confirm.value !== su.password.value) fail(su.confirm, "The passwords don't match.");
   return ok;
@@ -225,39 +239,33 @@ function validateSignup() {
 // Which field a backend error message belongs under
 function fieldForError(message) {
   const m = message.toLowerCase();
-  if (m.includes("clinic code")) return su.code;
-  if (m.includes("staff id")) return su.staff;
+  if (m.includes("activation code") || m.includes("staff id") || m.includes("already activated")) return su.code;
   if (m.includes("email")) return su.email;
   if (m.includes("password")) return su.password;
-  if (m.includes("name")) return su.name;
-  return su.confirm;  // anything else: show it just above the button
+  return su.confirm;  // anything else: just above the button
 }
 
 signupForm.addEventListener("submit", async event => {
   event.preventDefault(); // stop the page reloading
   if (!validateSignup()) return;
-
   if (!USE_BACKEND_LOGIN) {
-    showError(su.confirm, "Creating accounts needs the backend (USE_BACKEND_LOGIN = true).");
+    showError(su.confirm, "Activating accounts needs the backend (USE_BACKEND_LOGIN = true).");
     return;
   }
-
   const button = document.querySelector("#signup-btn");
   button.disabled = true;
-  button.textContent = "Creating account…";
+  button.textContent = "Activating…";
   try {
-    const data = await postToBackend(REGISTER_URL, {
-      name: su.name.value.trim(),
+    const data = await postToBackend(ACTIVATE_URL, {
+      staff_id: su.staff.value.trim(),
+      activation_code: su.code.value.trim(),
       email: su.email.value.trim(),
-      staff_id: su.staff.value.trim() || null,
-      password: su.password.value,
-      clinic_code: su.code.value.trim()
+      password: su.password.value
     });
-    // The new account is logged straight in (until the tab closes)
-    saveUser({ ...data.user, token: data.token }, false);
+    saveUser({ ...data.user, token: data.token }, false);   // logged straight in
   } catch (error) {
     showError(fieldForError(error.message), error.message);
     button.disabled = false;
-    button.textContent = "Create account";
+    button.textContent = "Activate and log in";
   }
 });
