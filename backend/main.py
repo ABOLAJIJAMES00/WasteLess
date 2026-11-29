@@ -3,7 +3,8 @@ WasteLess backend.
 
 Endpoints (try them all at http://localhost:8000/docs):
     POST /api/login                 email/staff ID + password -> token and user details
-    POST /api/register              create an account (needs a clinic code)
+    POST /api/activate              first sign-in: staff ID + activation code from a manager -> account
+    GET/POST /api/roster            managers: pre-register staff and get their activation codes
     GET  /api/vaccines              list of vaccine types (name, doses per vial, time limit)
     POST /api/vaccines              add a vaccine type
     POST /api/vials                 register a vial when it is opened
@@ -12,6 +13,7 @@ Endpoints (try them all at http://localhost:8000/docs):
     POST /api/vials/{id}/discard    discard a vial and record the wasted doses + reason
     GET  /api/wastage?days=7        wastage report for the Wastage page
     GET  /api/dashboard             today's numbers for the Home page
+    GET  /api/weekly?weeks_back=1   Spotify-style weekly recap (Monday to Sunday)
     GET  /api/impact                the clinic's REAL impact + booking advice from its own records
     GET  /api/clinics               list of clinics (names only, for transfers)
     GET  /api/clinics/overview      managers: every clinic side by side + suggested transfers
@@ -38,16 +40,26 @@ Test accounts:
     demo@wasteless.org     / demo1234   (used by the "Try demo account" button)
     amina.bello@clinic.org / amina2026  (staff ID: STF-001)
 
-Clinic codes for creating an account (see SAMPLE_CLINICS):
-    WL-RURAL-01   Rural Clinic · Sub-Saharan Africa
-    WL-ASIA-01    Rural Clinic · South Asia
-    WL-URBAN-01   Urban Health Centre
-    WL-DISTRICT-01   district manager (sees every clinic) - see MANAGER_CODE
+Who can sign in (like a student portal: you must be on the list first):
+    1. A manager pre-registers each staff member (name, staff ID, clinic) on the Clinics page
+       and gets a one-time activation code (valid 7 days) to give them.
+    2. The staff member activates on the login page with staff ID + activation code,
+       and sets their own email and password. Nobody else can create an account.
+    3. Managers can remove someone's access at any time. 5 wrong passwords lock a login for 15 minutes.
+The first manager is made from the terminal:
+    python main.py add-manager "Full Name" email@example.org their-password
 Demo manager: manager@wasteless.org / demo1234
 
 Run:
     python -m pip install fastapi uvicorn
     python -m uvicorn main:app --reload --port 8000
+
+Settings for an online server (environment variables; all optional on your laptop):
+    WASTELESS_SECRET        long random text that signs login tokens (REQUIRED online)
+    WASTELESS_DB            where to keep the database, e.g. /data/wasteless.db on a Railway volume
+    WASTELESS_FRONTEND_URL  the frontend's address, e.g. https://wasteless.vercel.app (comma-separate several)
+    WASTELESS_DEMO          set to 1 for a demo server: fills demo data when the database is empty,
+                            and lets managers press "Reset demo data" on the Clinics page
 
 Demo data (run just before a demo, takes a second, works while the server runs):
     python main.py demo
@@ -76,9 +88,12 @@ app = FastAPI(title="WasteLess API")
 
 # The frontend is opened straight from disk or from Live Server, so allow any origin for now.
 # Tighten this once the frontend is hosted somewhere.
+# Which websites may call this API. Online, set WASTELESS_FRONTEND_URL to the frontend's address.
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("WASTELESS_FRONTEND_URL", "*").split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -88,7 +103,10 @@ app.add_middleware(
 #                              DATABASE
 # =====================================================================
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasteless.db")
+# On your laptop the database sits next to this file. Online, point WASTELESS_DB at a disk that is kept
+# between restarts (on Railway: a volume mounted at /data -> WASTELESS_DB=/data/wasteless.db).
+DB_PATH = os.environ.get("WASTELESS_DB") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasteless.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
 
 @contextmanager
@@ -128,7 +146,22 @@ CREATE TABLE IF NOT EXISTS users (
     name          TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     clinic_id     INTEGER REFERENCES clinics(id),
-    role          TEXT NOT NULL DEFAULT 'staff'     -- staff | manager
+    role          TEXT NOT NULL DEFAULT 'staff',    -- staff | manager
+    active        INTEGER NOT NULL DEFAULT 1        -- 0 = access removed by a manager
+);
+
+-- STAFF ROSTER: people a manager has pre-registered. Only they can activate an account.
+CREATE TABLE IF NOT EXISTS staff_roster (
+    id               INTEGER PRIMARY KEY,
+    clinic_id        INTEGER NOT NULL REFERENCES clinics(id),
+    staff_id         TEXT    NOT NULL UNIQUE,
+    name             TEXT    NOT NULL,
+    role             TEXT    NOT NULL DEFAULT 'staff',   -- staff | manager
+    code_hash        TEXT,                               -- activation code, hashed like a password
+    code_expires_at  TEXT,
+    created_by       INTEGER NOT NULL REFERENCES users(id),
+    created_at       TEXT    NOT NULL,
+    user_id          INTEGER REFERENCES users(id)        -- filled in once they activate
 );
 
 -- One row per kind of vaccine. The open-vial time limit lives here,
@@ -275,6 +308,8 @@ def migrate_to_clinics(con) -> None:
 
     if "role" not in cols("users"):
         con.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'staff'")
+    if "active" not in cols("users"):
+        con.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
     if "clinic_id" not in cols("vials"):
         con.execute("ALTER TABLE vials ADD COLUMN clinic_id INTEGER REFERENCES clinics(id)")
@@ -319,10 +354,18 @@ def check_password(password: str, stored: str) -> bool:
 
 # Sample data, added only when the database is new (empty).
 # Change these codes before demo day if the repo is public.
+# Two practice hospitals. Each one's records are kept apart: staff only ever see their own hospital.
+# To rename them, change the names here and restart (the codes stay the same).
 SAMPLE_CLINICS = [
-    ("Rural Clinic · Sub-Saharan Africa", "WL-RURAL-01"),
-    ("Rural Clinic · South Asia", "WL-ASIA-01"),
-    ("Urban Health Centre", "WL-URBAN-01"),
+    ("Practice Hospital A", "WL-HOSP-A"),
+    ("Practice Hospital B", "WL-HOSP-B"),
+]
+# Older versions used area-based clinics. They are renamed to the hospitals on start (records kept).
+OLD_CLINIC_CODES = {"WL-RURAL-01": "WL-HOSP-A", "WL-URBAN-01": "WL-HOSP-B"}
+# One demo nurse per hospital (password demo1234), so each hospital can be tried from the login page.
+DEMO_NURSES = [
+    ("demo@wasteless.org", "STF-000", "Amina Bello", "WL-HOSP-A"),
+    ("kemi.adeyemi@clinic.org", "STF-201", "Kemi Adeyemi", "WL-HOSP-B"),
 ]
 SAMPLE_USERS = [
     ("demo@wasteless.org", "STF-000", "Amina Bello", "demo1234"),
@@ -350,6 +393,31 @@ SAMPLE_VACCINES = [
     ("Hepatitis B", 10, 28 * DAYS, 0),
     ("Td (tetanus-diphtheria)", 10, 28 * DAYS, 0),
 ]
+
+
+def upgrade_clinics(con):
+    """Rename the old area-based clinics to the practice hospitals, and remove the unused third one."""
+    names = dict((code, name) for name, code in SAMPLE_CLINICS)
+    for old_code, new_code in OLD_CLINIC_CODES.items():
+        row = con.execute("SELECT id FROM clinics WHERE code = ?", (old_code,)).fetchone()
+        if row and not con.execute("SELECT 1 FROM clinics WHERE code = ?", (new_code,)).fetchone():
+            con.execute("UPDATE clinics SET name = ?, code = ? WHERE id = ?", (names[new_code], new_code, row["id"]))
+    # The old "South Asia" clinic: removed if nothing was ever recorded there
+    old = con.execute("SELECT id FROM clinics WHERE code = 'WL-ASIA-01'").fetchone()
+    if old:
+        used = any(con.execute(f"SELECT 1 FROM {table} WHERE clinic_id = ? LIMIT 1", (old["id"],)).fetchone()
+                   for table in ("users", "vials", "batches", "session_plans", "staff_roster"))
+        used = used or con.execute("SELECT 1 FROM stock_movements WHERE other_clinic_id = ? LIMIT 1", (old["id"],)).fetchone()
+        if not used:
+            con.execute("DELETE FROM clinics WHERE id = ?", (old["id"],))
+    # Make sure both hospitals exist, and keep their names in step with SAMPLE_CLINICS
+    for name, code in SAMPLE_CLINICS:
+        if con.execute("SELECT 1 FROM clinics WHERE code = ?", (code,)).fetchone():
+            con.execute("UPDATE clinics SET name = ? WHERE code = ?", (name, code))
+        else:
+            con.execute("INSERT INTO clinics (name, code) VALUES (?, ?)", (name, code))
+    # Vials keep a copy of their clinic's name: refresh it
+    con.execute("UPDATE vials SET clinic = (SELECT name FROM clinics WHERE clinics.id = vials.clinic_id) WHERE clinic_id IS NOT NULL")
 
 
 def init_db():
@@ -400,6 +468,13 @@ def init_db():
         # Older sample users with no clinic go to the first one
         con.execute("UPDATE users SET clinic_id = ? WHERE clinic_id IS NULL", (first_clinic,))
         migrate_to_clinics(con)
+        upgrade_clinics(con)
+        # Accounts made before the staff list existed are added to it, so managers can see and manage them
+        con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
+                       SELECT u.clinic_id, u.staff_id, u.name, u.role, u.id, ?, u.id FROM users u
+                       WHERE u.clinic_id IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM staff_roster r WHERE r.user_id = u.id OR upper(r.staff_id) = upper(u.staff_id))""",
+                    (to_iso(now_utc()),))
 
         # The demo district manager (can see every clinic)
         if not con.execute("SELECT 1 FROM users WHERE email = 'manager@wasteless.org'").fetchone():
@@ -407,6 +482,22 @@ def init_db():
                 "INSERT INTO users (email, staff_id, name, password_hash, clinic_id, role) VALUES (?, ?, ?, ?, ?, 'manager')",
                 ("manager@wasteless.org", "MGR-001", "Ngozi Eze", hash_password("demo1234"), first_clinic),
             )
+            con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
+                           SELECT clinic_id, staff_id, name, role, id, ?, id FROM users WHERE email = 'manager@wasteless.org'""",
+                        (to_iso(now_utc()),))
+
+        # A demo nurse for each practice hospital
+        for email, staff_id, name, code in DEMO_NURSES:
+            clinic = con.execute("SELECT id FROM clinics WHERE code = ?", (code,)).fetchone()
+            if not clinic or con.execute("SELECT 1 FROM users WHERE lower(email) = ? OR upper(staff_id) = ?",
+                                         (email, staff_id)).fetchone():
+                continue
+            uid = con.execute(
+                "INSERT INTO users (email, staff_id, name, password_hash, clinic_id) VALUES (?, ?, ?, ?, ?)",
+                (email, staff_id, name, hash_password("demo1234"), clinic["id"])).lastrowid
+            if not con.execute("SELECT 1 FROM staff_roster WHERE upper(staff_id) = ?", (staff_id,)).fetchone():
+                con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
+                               VALUES (?, ?, ?, 'staff', ?, ?, ?)""", (clinic["id"], staff_id, name, uid, to_iso(now_utc()), uid))
 
         # Add any standard vaccine the list doesn't have yet (vaccines staff typed are kept as they are)
         for vaccine in SAMPLE_VACCINES:
@@ -452,8 +543,8 @@ def read_token(token: str) -> Optional[int]:
         if payload["exp"] < time.time() or not isinstance(payload["sub"], int):
             return None
         with db() as con:
-            found = con.execute("SELECT id FROM users WHERE id = ?", (payload["sub"],)).fetchone()
-        return found["id"] if found else None
+            found = con.execute("SELECT id FROM users WHERE id = ? AND active = 1", (payload["sub"],)).fetchone()
+        return found["id"] if found else None   # removed staff are logged out straight away
     except Exception:
         return None
 
@@ -532,9 +623,23 @@ class LoginResponse(BaseModel):
     user: UserOut
 
 
+# Too many wrong passwords for one login -> locked for a while (kept in memory; a restart clears it)
+MAX_FAILED_LOGINS = 5
+LOCK_MINUTES = 15
+failed_logins: dict[str, list[float]] = {}
+
+
+def recent_failures(login_name: str) -> list[float]:
+    cutoff = time.time() - LOCK_MINUTES * 60
+    failed_logins[login_name] = [t for t in failed_logins.get(login_name, []) if t > cutoff]
+    return failed_logins[login_name]
+
+
 @app.post("/api/login", response_model=LoginResponse, tags=["login"])
 def login(req: LoginRequest) -> LoginResponse:
     login_name = req.email.strip().lower()
+    if len(recent_failures(login_name)) >= MAX_FAILED_LOGINS:
+        raise HTTPException(429, f"Too many wrong passwords. Try again in {LOCK_MINUTES} minutes, or ask your manager.")
     with db() as con:
         user = con.execute(
             USER_SELECT + " WHERE lower(u.email) = ? OR lower(u.staff_id) = ?",
@@ -542,7 +647,12 @@ def login(req: LoginRequest) -> LoginResponse:
         ).fetchone()
     # Same message for "no such user" and "wrong password", so nobody can probe for accounts.
     if not user or not check_password(req.password, user["password_hash"]):
-        raise HTTPException(401, "Wrong email or password.")
+        failed_logins.setdefault(login_name, []).append(time.time())
+        left = MAX_FAILED_LOGINS - len(recent_failures(login_name))
+        raise HTTPException(401, "Wrong email or password." + (f" {left} tries left." if 0 < left <= 2 else ""))
+    if not user["active"]:
+        raise HTTPException(403, "Your access has been removed. Ask your clinic manager.")
+    failed_logins.pop(login_name, None)
     return login_response(user)
 
 
@@ -588,8 +698,16 @@ def next_staff_id(con) -> str:
     return f"STF-{max(numbers, default=0) + 1:03d}"
 
 
+# Open sign-up is switched off: accounts are only created by activation (see STAFF ACCESS below).
+# Set to True only for a quick test where anyone with a clinic code may join.
+ALLOW_OPEN_SIGNUP = False
+
+
 @app.post("/api/register", response_model=LoginResponse, status_code=201, tags=["login"])
 def register(req: RegisterRequest) -> LoginResponse:
+    if not ALLOW_OPEN_SIGNUP:
+        raise HTTPException(403, "Accounts are by invitation only. Ask your clinic manager for your staff ID "
+                                 "and activation code, then use 'Activate your account'.")
     name = " ".join(req.name.split())          # tidy extra spaces
     email = req.email.strip().lower()
     staff_id = (req.staff_id or "").strip().upper()
@@ -619,6 +737,188 @@ def register(req: RegisterRequest) -> LoginResponse:
         )
         user = con.execute(USER_SELECT + " WHERE u.id = ?", (cur.lastrowid,)).fetchone()
     # Log the new person straight in
+    return login_response(user)
+
+
+# =====================================================================
+#              STAFF ACCESS: pre-registered staff + activation codes
+# =====================================================================
+ACTIVATION_DAYS = 7
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"     # no 0/O or 1/I/L, so codes are easy to read out
+
+
+def new_activation_code() -> str:
+    """e.g. 'K7QM-3FXA' - random, 8 characters."""
+    raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+    return raw[:4] + "-" + raw[4:]
+
+
+def clean_code(code: str) -> str:
+    return code.strip().upper().replace(" ", "").replace("-", "")
+
+
+class RosterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    staff_id: Optional[str] = Field(None, max_length=20)      # leave empty to get one made
+    clinic_id: int
+    role: Literal["staff", "manager"] = "staff"
+
+
+class RosterEntry(BaseModel):
+    id: int
+    name: str
+    staff_id: str
+    clinic: str
+    role: str
+    status: Literal["waiting", "expired", "active", "removed"]
+    code_expires_at: Optional[str]
+    user_id: Optional[int]
+    email: Optional[str]
+
+
+class RosterCode(BaseModel):
+    entry: RosterEntry
+    activation_code: str        # shown ONCE: give it to the person, it isn't stored readable
+    expires_at: str
+
+
+def roster_entry(row: sqlite3.Row) -> RosterEntry:
+    if row["user_id"]:
+        status = "active" if row["active"] else "removed"
+    elif row["code_expires_at"] and row["code_expires_at"] < to_iso(now_utc()):
+        status = "expired"
+    else:
+        status = "waiting"
+    return RosterEntry(id=row["id"], name=row["name"], staff_id=row["staff_id"], clinic=row["clinic_name"],
+                       role=row["role"], status=status, code_expires_at=row["code_expires_at"],
+                       user_id=row["user_id"], email=row["email"])
+
+
+ROSTER_SELECT = """
+    SELECT r.*, c.name AS clinic_name, u.active AS active, u.email AS email
+    FROM staff_roster r JOIN clinics c ON c.id = r.clinic_id LEFT JOIN users u ON u.id = r.user_id
+"""
+
+
+def issue_code(con, roster_id: int) -> tuple[str, str]:
+    code = new_activation_code()
+    expires = to_iso(now_utc() + timedelta(days=ACTIVATION_DAYS))
+    con.execute("UPDATE staff_roster SET code_hash = ?, code_expires_at = ? WHERE id = ?",
+                (hash_password(clean_code(code)), expires, roster_id))
+    return code, expires
+
+
+@app.get("/api/roster", response_model=list[RosterEntry], tags=["staff access"])
+def list_roster(scope: Scope = Depends(require_manager)):
+    """Everyone who has been pre-registered, and whether they've activated."""
+    with db() as con:
+        return [roster_entry(r) for r in con.execute(ROSTER_SELECT + " ORDER BY r.created_at DESC")]
+
+
+@app.post("/api/roster", response_model=RosterCode, status_code=201, tags=["staff access"])
+def add_to_roster(req: RosterIn, scope: Scope = Depends(require_manager)):
+    """Pre-register a staff member. Returns their one-time activation code."""
+    name = " ".join(req.name.split())
+    staff_id = (req.staff_id or "").strip().upper()
+    if staff_id and not STAFF_ID_PATTERN.match(staff_id):
+        raise HTTPException(422, "Staff ID can only use letters, numbers and dashes (2-20 characters).")
+    with db() as con:
+        if not con.execute("SELECT 1 FROM clinics WHERE id = ?", (req.clinic_id,)).fetchone():
+            raise HTTPException(404, "That clinic doesn't exist.")
+        if not staff_id:
+            taken = [r[0] for r in con.execute("SELECT staff_id FROM users UNION SELECT staff_id FROM staff_roster")]
+            numbers = [int(t[4:]) for t in taken if t.startswith("STF-") and t[4:].isdigit()]
+            staff_id = f"STF-{max(numbers, default=0) + 1:03d}"
+        elif con.execute("SELECT 1 FROM users WHERE upper(staff_id) = ? UNION SELECT 1 FROM staff_roster WHERE upper(staff_id) = ?",
+                         (staff_id, staff_id)).fetchone():
+            raise HTTPException(409, f"Staff ID {staff_id} is already used.")
+        roster_id = con.execute(
+            """INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (req.clinic_id, staff_id, name, req.role, scope.user_id, to_iso(now_utc()))).lastrowid
+        code, expires = issue_code(con, roster_id)
+        entry = roster_entry(con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone())
+    return RosterCode(entry=entry, activation_code=code, expires_at=expires)
+
+
+@app.post("/api/roster/{roster_id}/new-code", response_model=RosterCode, tags=["staff access"])
+def new_code(roster_id: int, scope: Scope = Depends(require_manager)):
+    """Lost or expired code: make a new one (the old one stops working)."""
+    with db() as con:
+        row = con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Not on the staff list.")
+        if row["user_id"]:
+            raise HTTPException(409, f"{row['name']} has already activated their account.")
+        code, expires = issue_code(con, roster_id)
+        entry = roster_entry(con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone())
+    return RosterCode(entry=entry, activation_code=code, expires_at=expires)
+
+
+@app.post("/api/roster/{roster_id}/remove", response_model=RosterEntry, tags=["staff access"])
+def remove_access(roster_id: int, scope: Scope = Depends(require_manager)):
+    """Someone left or shouldn't have access: block their account (records they made stay)."""
+    with db() as con:
+        row = con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Not on the staff list.")
+        if row["user_id"] == scope.user_id:
+            raise HTTPException(409, "You can't remove your own access.")
+        if row["user_id"]:
+            con.execute("UPDATE users SET active = 0 WHERE id = ?", (row["user_id"],))
+        else:   # not activated yet: just cancel the code
+            con.execute("UPDATE staff_roster SET code_hash = NULL, code_expires_at = ? WHERE id = ?",
+                        (to_iso(now_utc() - timedelta(seconds=1)), roster_id))
+        return roster_entry(con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone())
+
+
+@app.post("/api/roster/{roster_id}/restore", response_model=RosterEntry, tags=["staff access"])
+def restore_access(roster_id: int, scope: Scope = Depends(require_manager)):
+    with db() as con:
+        row = con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone()
+        if not row or not row["user_id"]:
+            raise HTTPException(404, "No account to restore. Give them a new activation code instead.")
+        con.execute("UPDATE users SET active = 1 WHERE id = ?", (row["user_id"],))
+        return roster_entry(con.execute(ROSTER_SELECT + " WHERE r.id = ?", (roster_id,)).fetchone())
+
+
+class ActivateIn(BaseModel):
+    staff_id: str = Field(min_length=2, max_length=20)
+    activation_code: str = Field(min_length=4, max_length=20)
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=8, max_length=200)
+
+
+@app.post("/api/activate", response_model=LoginResponse, status_code=201, tags=["staff access"])
+def activate(req: ActivateIn) -> LoginResponse:
+    """First sign-in for pre-registered staff. Creates their account and logs them in."""
+    staff_id = req.staff_id.strip().upper()
+    email = req.email.strip().lower()
+    key = "activate:" + staff_id.lower()
+    if len(recent_failures(key)) >= MAX_FAILED_LOGINS:
+        raise HTTPException(429, f"Too many wrong codes. Try again in {LOCK_MINUTES} minutes, or ask your manager.")
+    if not EMAIL_PATTERN.match(email):
+        raise HTTPException(422, "That email doesn't look right.")
+    with db() as con:
+        row = con.execute("SELECT * FROM staff_roster WHERE upper(staff_id) = ?", (staff_id,)).fetchone()
+        ok = (row is not None and row["code_hash"] and not row["user_id"]
+              and check_password(clean_code(req.activation_code), row["code_hash"]))
+        if not ok:
+            failed_logins.setdefault(key, []).append(time.time())
+            if row is not None and row["user_id"]:
+                raise HTTPException(409, "This account is already activated. Log in with your email or staff ID.")
+            # Same message whether the staff ID or the code is wrong
+            raise HTTPException(401, "That staff ID and activation code don't match. Check them with your manager.")
+        if row["code_expires_at"] < to_iso(now_utc()):
+            raise HTTPException(410, "This activation code has expired. Ask your manager for a new one.")
+        if con.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
+            raise HTTPException(409, "An account with this email already exists.")
+        user_id = con.execute(
+            "INSERT INTO users (email, staff_id, name, password_hash, clinic_id, role) VALUES (?, ?, ?, ?, ?, ?)",
+            (email, row["staff_id"], row["name"], hash_password(req.password), row["clinic_id"], row["role"])).lastrowid
+        con.execute("UPDATE staff_roster SET user_id = ?, code_hash = NULL WHERE id = ?", (user_id, row["id"]))
+        user = con.execute(USER_SELECT + " WHERE u.id = ?", (user_id,)).fetchone()
+    failed_logins.pop(key, None)
     return login_response(user)
 
 
@@ -1605,6 +1905,130 @@ def build_dashboard(clinic_id: int, tz_offset: int) -> Dashboard:
     )
 
 
+# ---------------- Weekly recap (Spotify-style):  GET /api/weekly?weeks_back=1&tz_offset=60 ----------------
+# A week runs Monday to Sunday in the clinic's time. weeks_back=0 is this week so far,
+# 1 is last week (the default: a fresh recap appears every Monday), 2 the week before, and so on.
+
+class WeeklyRecap(BaseModel):
+    week_start: str                  # Monday, YYYY-MM-DD
+    week_end: str                    # Sunday, YYYY-MM-DD
+    weeks_back: int
+    is_current: bool                 # this week, still going
+    has_older: bool                  # there are records before this week
+    doses_given: int
+    vials_opened: int
+    doses_wasted: int
+    vials_discarded: int
+    wastage_pct: float
+    cost: Optional[float]            # only from recorded prices
+    priced_discards: int
+    prev_doses_given: int            # the week before, for comparisons
+    prev_wastage_pct: Optional[float]
+    top_vaccine: Optional[str]       # most doses given
+    top_vaccine_doses: int
+    top_reason: Optional[str]
+    top_reason_share: int
+    busiest_day: Optional[str]       # YYYY-MM-DD
+    busiest_day_doses: int
+    clinic_days: int                 # days with any doses given or wasted
+    clean_days: int                  # of those, days with zero waste
+    top_vaccinator: Optional[str]
+    top_vaccinator_doses: int
+    improving_weeks: int             # weeks in a row (ending this one) where wastage went down
+
+
+def week_numbers(con, clinic_id: int, local: timezone, monday) -> dict:
+    """Doses, vials and waste for one Monday-to-Sunday week."""
+    start = period_start(local, monday)
+    end = period_start(local, monday + timedelta(days=7))
+    waste, doses = load_period(con, start, end, clinic_id=clinic_id)
+    givers = con.execute(
+        """SELECT u.name, COUNT(*) AS n FROM doses d JOIN vials v ON v.id = d.vial_id JOIN users u ON u.id = d.given_by
+           WHERE d.given_at >= ? AND d.given_at < ? AND v.clinic_id = ? GROUP BY u.id ORDER BY n DESC LIMIT 1""",
+        (start, end, clinic_id)).fetchone()
+    opened = con.execute("SELECT COUNT(*) FROM vials WHERE opened_at >= ? AND opened_at < ? AND clinic_id = ?",
+                         (start, end, clinic_id)).fetchone()[0]
+    wasted = sum(w["doses_wasted"] for w in waste)
+    return {"waste": waste, "doses": doses, "given": len(doses), "wasted": wasted, "opened": opened,
+            "pct": pct(wasted, len(doses)), "top_giver": givers}
+
+
+@app.get("/api/weekly", response_model=WeeklyRecap, tags=["dashboard"])
+def weekly_recap(
+    weeks_back: int = Query(1, ge=0, le=104),
+    tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60),
+    scope: Scope = Depends(require_clinic),
+):
+    local = timezone(timedelta(minutes=tz_offset))
+    today = now_utc().astimezone(local).date()
+    this_monday = today - timedelta(days=today.weekday())
+    monday = this_monday - timedelta(weeks=weeks_back)
+
+    def local_day(iso: str) -> str:
+        return datetime.fromisoformat(iso).astimezone(local).date().isoformat()
+
+    with db() as con:
+        week = week_numbers(con, scope.clinic_id, local, monday)
+        prev = week_numbers(con, scope.clinic_id, local, monday - timedelta(weeks=1))
+        first = con.execute(
+            """SELECT MIN(d.given_at) FROM doses d JOIN vials v ON v.id = d.vial_id WHERE v.clinic_id = ?""",
+            (scope.clinic_id,)).fetchone()[0]
+        # Weeks in a row where wastage went down (only weeks with activity count)
+        streak, newer, back = 0, week, monday
+        if week["given"] + week["wasted"] > 0:
+            for _ in range(26):
+                back -= timedelta(weeks=1)
+                older = prev if back == monday - timedelta(weeks=1) else week_numbers(con, scope.clinic_id, local, back)
+                if older["given"] + older["wasted"] == 0 or newer["pct"] >= older["pct"]:
+                    break
+                streak += 1
+                newer = older
+
+    per_day: dict[str, dict] = {}
+    by_vaccine: dict[str, int] = {}
+    for d in week["doses"]:
+        per_day.setdefault(local_day(d["given_at"]), {"given": 0, "wasted": 0})["given"] += 1
+        by_vaccine[d["vaccine"]] = by_vaccine.get(d["vaccine"], 0) + 1
+    reasons: dict[str, int] = {}
+    for w in week["waste"]:
+        per_day.setdefault(local_day(w["recorded_at"]), {"given": 0, "wasted": 0})["wasted"] += w["doses_wasted"]
+        reasons[w["reason"]] = reasons.get(w["reason"], 0) + w["doses_wasted"]
+
+    busiest = max(per_day.items(), key=lambda kv: kv[1]["given"]) if per_day else None
+    top_vac = max(by_vaccine.items(), key=lambda kv: kv[1]) if by_vaccine else None
+    top_reason = max(reasons.items(), key=lambda kv: kv[1]) if reasons else None
+    cost, priced = known_cost(week["waste"])
+    prev_active = prev["given"] + prev["wasted"] > 0
+
+    return WeeklyRecap(
+        week_start=monday.isoformat(),
+        week_end=(monday + timedelta(days=6)).isoformat(),
+        weeks_back=weeks_back,
+        is_current=weeks_back == 0,
+        has_older=bool(first) and local_day(first) < monday.isoformat(),
+        doses_given=week["given"],
+        vials_opened=week["opened"],
+        doses_wasted=week["wasted"],
+        vials_discarded=len(week["waste"]),
+        wastage_pct=week["pct"],
+        cost=cost,
+        priced_discards=priced,
+        prev_doses_given=prev["given"],
+        prev_wastage_pct=prev["pct"] if prev_active else None,
+        top_vaccine=top_vac[0] if top_vac else None,
+        top_vaccine_doses=top_vac[1] if top_vac else 0,
+        top_reason=REASON_LABELS[top_reason[0]] if top_reason else None,
+        top_reason_share=round(top_reason[1] / week["wasted"] * 100) if top_reason and week["wasted"] else 0,
+        busiest_day=busiest[0] if busiest and busiest[1]["given"] else None,
+        busiest_day_doses=busiest[1]["given"] if busiest else 0,
+        clinic_days=len(per_day),
+        clean_days=sum(1 for v in per_day.values() if v["wasted"] == 0),
+        top_vaccinator=week["top_giver"]["name"] if week["top_giver"] else None,
+        top_vaccinator_doses=week["top_giver"]["n"] if week["top_giver"] else 0,
+        improving_weeks=streak,
+    )
+
+
 # =====================================================================
 #              REAL IMPACT (Impact page):  GET /api/impact?tz_offset=60
 # =====================================================================
@@ -2123,8 +2547,8 @@ def seed_demo():
             con.execute(f"DELETE FROM {table}")
 
         clinics = {r["code"]: r for r in con.execute("SELECT * FROM clinics")}
-        rural = clinics.get("WL-RURAL-01") or con.execute("SELECT * FROM clinics ORDER BY id LIMIT 1").fetchone()
-        urban = clinics.get("WL-URBAN-01") or con.execute("SELECT * FROM clinics ORDER BY id DESC LIMIT 1").fetchone()
+        rural = clinics.get("WL-HOSP-A") or con.execute("SELECT * FROM clinics ORDER BY id LIMIT 1").fetchone()   # Hospital A
+        urban = clinics.get("WL-HOSP-B") or con.execute("SELECT * FROM clinics ORDER BY id DESC LIMIT 1").fetchone()  # Hospital B
         vaccines = {r["name"]: r for r in con.execute("SELECT * FROM vaccines")}
 
         # Extra staff so the logs show different names
@@ -2134,9 +2558,12 @@ def seed_demo():
                 ("kemi.adeyemi@clinic.org", "STF-201", "Kemi Adeyemi", urban),
                 ("tunde.bakare@clinic.org", "STF-202", "Tunde Bakare", urban)]:
             if not con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
-                con.execute(
+                uid = con.execute(
                     "INSERT INTO users (email, staff_id, name, password_hash, clinic_id) VALUES (?, ?, ?, ?, ?)",
-                    (email, staff_id, name, hash_password("demo1234"), clinic["id"]))
+                    (email, staff_id, name, hash_password("demo1234"), clinic["id"])).lastrowid
+                if not con.execute("SELECT 1 FROM staff_roster WHERE upper(staff_id) = ?", (staff_id,)).fetchone():
+                    con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
+                                   VALUES (?, ?, ?, 'staff', ?, ?, ?)""", (clinic["id"], staff_id, name, uid, to_iso(now), uid))
 
         def seed_clinic(clinic, plan_for_day, waste_start, waste_improve, open_now, shelf):
             staff = [r["id"] for r in con.execute(
@@ -2214,7 +2641,7 @@ def seed_demo():
                                VALUES (?, 'received', ?, ?, ?)""", (batch_id, vials + 10, to_iso(now - timedelta(days=20)), staff[0]))
 
         SII, SANOFI = "Serum Institute of India", "Sanofi Pasteur"
-        # Rural clinic: busier, started with high wastage
+        # Practice Hospital A: busier, started with high wastage
         seed_clinic(
             rural,
             plan_for_day=lambda: [("BCG", rnd.randint(1, 2)), ("Measles-Rubella", rnd.randint(1, 3)),
@@ -2230,7 +2657,7 @@ def seed_demo():
                    ("Measles-Rubella", "MR-55120", SII, 95, 3),  # low stock
                    ("Yellow Fever", "YF-80211", SANOFI, 16, 12),  # some won't be used in time
                    ("Yellow Fever", "YF-79004", SANOFI, -5, 2)])  # expired: remove
-        # Urban health centre: better organised, lower wastage; low on Yellow Fever, too much Measles-Rubella
+        # Practice Hospital B: better organised, lower wastage; low on Yellow Fever, too much Measles-Rubella
         seed_clinic(
             urban,
             plan_for_day=lambda: [("BCG", rnd.randint(1, 2)), ("Measles-Rubella", rnd.choice([0, 1])),
@@ -2242,16 +2669,62 @@ def seed_demo():
                    ("Yellow Fever", "YF-80211", SANOFI, 16, 1)])  # low stock
 
         counts = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("vials", "doses", "wastage")}
-    print(f"Demo data ready for 2 clinics: {counts['vials']} vials, {counts['doses']} doses, {counts['wastage']} discards.")
+    print(f"Demo data ready for 2 practice hospitals: {counts['vials']} vials, {counts['doses']} doses, {counts['wastage']} discards.")
     print(f"  {rural['name']}: log in as demo@wasteless.org / demo1234")
     print(f"  {urban['name']}: log in as kemi.adeyemi@clinic.org / demo1234")
     print("  District manager (sees both + suggested transfers): manager@wasteless.org / demo1234")
+
+
+# ---------------- Demo server helpers (only when WASTELESS_DEMO=1) ----------------
+DEMO_SERVER = os.environ.get("WASTELESS_DEMO") == "1"
+
+
+@app.get("/api/demo", tags=["demo"])
+def demo_status():
+    return {"reset_allowed": DEMO_SERVER}
+
+
+@app.post("/api/demo/reset", tags=["demo"])
+def demo_reset(scope: Scope = Depends(require_manager)):
+    """Managers on a demo server: refill the demo data (the 'open right now' vials start fresh)."""
+    if not DEMO_SERVER:
+        raise HTTPException(403, "Demo reset is switched off on this server.")
+    seed_demo()
+    return {"message": "Demo data refreshed."}
+
+
+if DEMO_SERVER:
+    with db() as _con:
+        _empty = _con.execute("SELECT COUNT(*) FROM vials").fetchone()[0] == 0
+    if _empty:
+        seed_demo()
+
+
+def add_manager(name: str, email: str, password: str) -> None:
+    """Create a manager account from the terminal (how the very first manager gets in)."""
+    email = email.strip().lower()
+    if len(password) < 8:
+        sys.exit("The password must be at least 8 characters.")
+    with db() as con:
+        if con.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
+            sys.exit(f"{email} already has an account.")
+        clinic = con.execute("SELECT id FROM clinics ORDER BY id LIMIT 1").fetchone()["id"]
+        staff_id = "MGR-" + secrets.token_hex(2).upper()
+        uid = con.execute(
+            "INSERT INTO users (email, staff_id, name, password_hash, clinic_id, role) VALUES (?, ?, ?, ?, ?, 'manager')",
+            (email, staff_id, " ".join(name.split()), hash_password(password), clinic)).lastrowid
+        con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
+                       VALUES (?, ?, ?, 'manager', ?, ?, ?)""", (clinic, staff_id, name, uid, to_iso(now_utc()), uid))
+    print(f"Manager account ready: {email} (staff ID {staff_id}). They can now pre-register staff on the Clinics page.")
 
 
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] == ["demo"]:
         seed_demo()
+    elif len(sys.argv) == 5 and sys.argv[1] == "add-manager":
+        add_manager(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         print("To start the server:  python -m uvicorn main:app --reload --port 8000")
         print("To load demo data:    python main.py demo")
+        print('To add a manager:     python main.py add-manager "Full Name" email@example.org password')
