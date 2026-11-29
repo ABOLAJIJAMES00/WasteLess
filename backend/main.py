@@ -14,6 +14,8 @@ Endpoints (try them all at http://localhost:8000/docs):
     GET  /api/wastage?days=7        wastage report for the Wastage page
     GET  /api/dashboard             today's numbers for the Home page
     GET  /api/weekly?weeks_back=1   Spotify-style weekly recap (Monday to Sunday)
+    GET/PUT /api/schedule           which weekdays each vaccine is given at this hospital
+    POST /api/demo/clear            managers, practice server only: empty one hospital's records
     GET  /api/impact                the clinic's REAL impact + booking advice from its own records
     GET  /api/clinics               list of clinics (names only, for transfers)
     GET  /api/clinics/overview      managers: every clinic side by side + suggested transfers
@@ -82,7 +84,7 @@ from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 app = FastAPI(title="WasteLess API")
 
@@ -240,6 +242,17 @@ CREATE TABLE IF NOT EXISTS session_plans (
     created_by        INTEGER NOT NULL REFERENCES users(id),
     updated_at        TEXT    NOT NULL,
     UNIQUE (clinic_id, plan_date, vaccine_id)
+);
+
+-- VACCINATION DAYS: which weekdays each hospital gives each vaccine (0 = Monday ... 6 = Sunday).
+-- No row = not set yet (WasteLess then assumes it can be given any day).
+CREATE TABLE IF NOT EXISTS vaccine_days (
+    clinic_id  INTEGER NOT NULL REFERENCES clinics(id),
+    vaccine_id INTEGER NOT NULL REFERENCES vaccines(id),
+    days       TEXT    NOT NULL,                 -- e.g. "1,3" = Tuesday and Thursday
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (clinic_id, vaccine_id)
 );
 
 -- One row per dose given. Lets us see busy hours and demand later.
@@ -1332,18 +1345,104 @@ def usage_per_day(con, clinic_id: int) -> dict[int, float]:
     return pace
 
 
-def add_expiry_risk(batches: list[BatchOut], per_day: Optional[float]) -> None:
+WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def vaccine_days(con, clinic_id: int) -> dict[int, list[int]]:
+    """{vaccine_id: [weekdays]} for the vaccines this hospital has set days for (0 = Monday)."""
+    return {r["vaccine_id"]: sorted(int(x) for x in r["days"].split(",") if x != "")
+            for r in con.execute("SELECT vaccine_id, days FROM vaccine_days WHERE clinic_id = ?", (clinic_id,))}
+
+
+def days_text(days: list[int]) -> str:
+    """[1, 3] -> 'Tuesday and Thursday'"""
+    names = [WEEKDAY_NAMES[d] for d in days]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def next_session(days: Optional[list[int]], after):
+    """The first vaccination day strictly after the given date (None if no days are set)."""
+    if not days:
+        return None
+    for i in range(1, 8):
+        day = after + timedelta(days=i)
+        if day.weekday() in days:
+            return day
+    return None
+
+
+def sessions_between(days: list[int], first, last) -> int:
+    """How many vaccination days fall from first to last (both included)."""
+    if not days or last < first:
+        return 0
+    total = (last - first).days + 1
+    weeks, rest = divmod(total, 7)
+    count = weeks * len(days)
+    for i in range(rest):
+        if (first + timedelta(days=weeks * 7 + i)).weekday() in days:
+            count += 1
+    return count
+
+
+def usage_per_session(con, clinic_id: int) -> dict[int, float]:
+    """Vials opened per vaccination session, from real records (a session = a day vials were opened)."""
+    since = now_utc() - timedelta(days=USAGE_WINDOW_DAYS)
+    rows = con.execute(
+        """SELECT vaccine_id, COUNT(*) AS n, COUNT(DISTINCT substr(opened_at, 1, 10)) AS sessions
+           FROM vials WHERE opened_at >= ? AND opened_at != expires_at AND clinic_id = ?
+           GROUP BY vaccine_id""",
+        (to_iso(since), clinic_id),
+    ).fetchall()
+    return {r["vaccine_id"]: r["n"] / r["sessions"] for r in rows if r["sessions"]}
+
+
+class Pace:
+    """How fast a hospital uses one vaccine: per vaccination day if days are set, otherwise per calendar day."""
+
+    def __init__(self, per_day: Optional[float], per_session: Optional[float], days: Optional[list[int]]):
+        self.per_day, self.per_session, self.days = per_day, per_session, days or None
+
+    def known(self) -> bool:
+        return bool(self.per_session if self.days else self.per_day)
+
+    def vials_until(self, days_ahead: int) -> float:
+        """Vials expected to be opened from today until days_ahead days from now."""
+        if self.days:
+            today = now_utc().date()
+            return (self.per_session or 0) * sessions_between(self.days, today, today + timedelta(days=max(0, days_ahead)))
+        return (self.per_day or 0) * max(0, days_ahead)
+
+    def per_week(self) -> Optional[float]:
+        if self.days:
+            return round(self.per_session * len(self.days), 1) if self.per_session else None
+        return round(self.per_day * 7, 1) if self.per_day else None
+
+    def describe(self, vaccine: str) -> str:
+        if self.days:
+            return (f"At your pace (about {self.per_session:.1f} {vaccine} vials per session, sessions on "
+                    f"{days_text(self.days)})")
+        return f"At your current pace (about {self.per_week():g} {vaccine} vials a week)"
+
+
+def clinic_paces(con, clinic_id: int) -> dict[int, Pace]:
+    per_day, per_session, days = usage_per_day(con, clinic_id), usage_per_session(con, clinic_id), vaccine_days(con, clinic_id)
+    return {vid: Pace(per_day.get(vid), per_session.get(vid), days.get(vid))
+            for vid in set(per_day) | set(per_session) | set(days)}
+
+
+def add_expiry_risk(batches: list[BatchOut], pace: Optional[Pace]) -> None:
     """
-    Soonest-expiry batches get used first. At the real pace of use, how many vials of each
-    batch will still be on the shelf on its expiry date? Fills in vials_at_risk.
+    Soonest-expiry batches get used first. At the real pace of use (counting only the hospital's
+    vaccination days, when set), how many vials of each batch will still be on the shelf on its
+    expiry date? Fills in vials_at_risk.
     """
-    if not per_day:
+    if not pace or not pace.known():
         return                       # no history = no guess
     used_before = 0.0                # vials of earlier-expiring batches that get used first
     for b in sorted(batches, key=lambda x: x.expiry_date):
         if b.status == "expired":
             continue
-        can_use_by_expiry = per_day * max(0, b.days_to_expiry) - used_before
+        can_use_by_expiry = pace.vials_until(b.days_to_expiry) - used_before
         will_use = max(0, min(b.vials_left, int(can_use_by_expiry)))
         b.vials_at_risk = b.vials_left - will_use
         used_before += b.vials_left
@@ -1360,13 +1459,13 @@ def build_stock(clinic_id: int) -> StockReport:
         batches = [batch_out(r) for r in con.execute(
             BATCH_SELECT + " WHERE b.vials_left > 0 AND b.clinic_id = ? ORDER BY b.expiry_date", (clinic_id,)).fetchall()]
         ever_stocked = {r[0] for r in con.execute("SELECT DISTINCT vaccine_id FROM batches WHERE clinic_id = ?", (clinic_id,))}
-        pace = usage_per_day(con, clinic_id)
+        paces = clinic_paces(con, clinic_id)
 
     result, alerts = [], []
     for vac in vaccines:
         mine = [b for b in batches if b.vaccine_id == vac["id"]]
-        per_day = pace.get(vac["id"])
-        add_expiry_risk(mine, per_day)
+        pace = paces.get(vac["id"])
+        add_expiry_risk(mine, pace)
         usable = [b for b in mine if b.status != "expired"]
         vials = sum(b.vials_left for b in usable)
         # Only warn about low stock for vaccines this clinic actually keeps in stock
@@ -1376,7 +1475,7 @@ def build_stock(clinic_id: int) -> StockReport:
         result.append(VaccineStock(
             vaccine_id=vac["id"], vaccine=vac["name"], doses_per_vial=vac["doses_per_vial"],
             vials_in_stock=vials, doses_in_stock=vials * vac["doses_per_vial"], low_stock=low,
-            vials_used_per_week=round(per_day * 7, 1) if per_day else None, batches=mine,
+            vials_used_per_week=pace.per_week() if pace else None, batches=mine,
         ))
         if low:
             alerts.append(StockAlert(kind="low_stock",
@@ -1389,7 +1488,7 @@ def build_stock(clinic_id: int) -> StockReport:
             elif b.vials_at_risk > 0:
                 # The useful warning: at the real pace of use, these vials won't be used in time
                 alerts.append(StockAlert(kind="expiry_risk", message=(
-                    f"At your current pace (about {round(per_day * 7, 1):g} {vac['name']} vials a week), "
+                    f"{pace.describe(vac['name'])}, "
                     f"{b.vials_at_risk} vial{'s' if b.vials_at_risk != 1 else ''} of lot {b.lot_number} will expire "
                     f"unused on {b.expiry_date}. Use this lot first, plan an extra session, or transfer the extras.")))
             elif b.status == "expiring_soon":
@@ -1551,6 +1650,11 @@ def build_plan_item(con, row, tz_offset: int, today) -> PlanItem:
     # Plain advice, all from the numbers above
     name = vac["name"]
     advice = []
+    days = vaccine_days(con, cid).get(vac["id"])
+    after = next_session(days, today) if days else None
+    after_text = f"{WEEKDAY_NAMES[after.weekday()]} {after.day} {after.strftime('%b')}" if after else None
+    if days and today.weekday() not in days:
+        advice.append(f"Today isn't one of your {name} days ({days_text(days)}). Check it's a planned extra session.")
     if expected == 0:
         advice.append(f"No {name} children expected today. Don't open a {name} vial unless enough children turn up.")
     elif to_come == 0:
@@ -1567,11 +1671,17 @@ def build_plan_item(con, row, tz_offset: int, today) -> PlanItem:
                 advice.append(f"{to_fill} dose{'s' if to_fill != 1 else ''} will be left over. They can be used in "
                               f"later sessions for up to {limit_text(vac['open_limit_hours'])} after opening, if the vial "
                               f"is kept at 2-8 °C, the VVM is fine and there's no sign of contamination.")
+                if after and (after - today).days * 24 < vac["open_limit_hours"]:
+                    advice.append(f"Keep the opened vial in the fridge for your next {name} session on {after_text}.")
+                elif after:
+                    advice.append(f"Your next {name} session ({after_text}) is after the opened vial's time limit, "
+                                  f"so leftovers can't be saved for it.")
         else:
             if new_vials and last_vial * 2 < d:
                 advice.append(f"The last vial would serve only {last_vial} child{'ren' if last_vial != 1 else ''} "
                               f"and waste {d - last_vial} doses. Open it only once those children are actually waiting, "
-                              f"or ask them to come to your next {name} session.")
+                              f"or ask them to come to your next {name} session"
+                              + (f" on {after_text}." if after_text else "."))
             if to_fill:
                 advice.append(f"{to_fill} more child{'ren' if to_fill != 1 else ''} (walk-ins, children who missed "
                               f"earlier doses) would use up every dose.")
@@ -1635,6 +1745,115 @@ def delete_plan(plan_id: int, scope: Scope = Depends(require_clinic)):
         if con.execute("DELETE FROM session_plans WHERE id = ? AND clinic_id = ?",
                        (plan_id, scope.clinic_id)).rowcount == 0:
             raise HTTPException(404, "That plan line doesn't exist.")
+
+
+# =====================================================================
+#     VACCINATION DAYS:  GET /api/schedule   PUT /api/schedule
+# =====================================================================
+# Hospitals don't vaccinate every day: BCG might be Thursdays only, measles Tuesdays and Thursdays.
+# Staff tick the days here. Stock warnings, the planner and the vial cards then count only those days.
+
+class ScheduleIn(BaseModel):
+    vaccine_id: int
+    days: list[int] = Field(max_length=7)     # 0 = Monday ... 6 = Sunday; empty = clear
+
+    @field_validator("days")
+    @classmethod
+    def valid_days(cls, value: list[int]) -> list[int]:
+        if any(d < 0 or d > 6 for d in value):
+            raise ValueError("Days go from 0 (Monday) to 6 (Sunday).")
+        return sorted(set(value))
+
+
+class UpcomingSession(BaseModel):
+    date: str                        # YYYY-MM-DD
+    is_today: bool
+
+
+class VaccineSchedule(BaseModel):
+    vaccine_id: int
+    vaccine: str
+    doses_per_vial: int
+    open_limit_hours: float
+    days: list[int]                  # empty = not set
+    next_sessions: list[UpcomingSession]   # within the next 7 days, today included
+    avg_children_per_session: Optional[float]   # from the last 4 weeks of real doses
+    vials_per_session: Optional[int]            # if a session's children are booked together
+    stock_vials: Optional[int]                  # unopened, not expired; None = not tracked
+
+
+class Schedule(BaseModel):
+    today: str
+    vaccines: list[VaccineSchedule]  # vaccines with days set, or used/stocked here; with days set first
+
+
+@app.get("/api/schedule", response_model=Schedule, tags=["planner"])
+def get_schedule(tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60), scope: Scope = Depends(require_clinic)):
+    import math
+    local = timezone(timedelta(minutes=tz_offset))
+    today = local_today(tz_offset)
+    since = to_iso(now_utc() - timedelta(days=USAGE_WINDOW_DAYS))
+    with db() as con:
+        days = vaccine_days(con, scope.clinic_id)
+        used = {r[0] for r in con.execute(
+            "SELECT DISTINCT vaccine_id FROM vials WHERE clinic_id = ? AND opened_at >= ?", (scope.clinic_id, since))}
+        stocked = {r[0]: r[1] for r in con.execute(
+            "SELECT vaccine_id, SUM(vials_left) FROM batches WHERE clinic_id = ? AND expiry_date >= ? GROUP BY vaccine_id",
+            (scope.clinic_id, now_utc().date().isoformat()))}
+        ever_stocked = {r[0] for r in con.execute("SELECT DISTINCT vaccine_id FROM batches WHERE clinic_id = ?",
+                                                  (scope.clinic_id,))}
+        wanted = set(days) | used | ever_stocked
+        result = []
+        for vac in con.execute("SELECT * FROM vaccines ORDER BY name COLLATE NOCASE").fetchall():
+            if vac["id"] not in wanted:
+                continue
+            times = [r[0] for r in con.execute(
+                """SELECT d.given_at FROM doses d JOIN vials v ON v.id = d.vial_id
+                   WHERE v.vaccine_id = ? AND v.clinic_id = ? AND d.given_at >= ?""", (vac["id"], scope.clinic_id, since))]
+            per_day: dict[str, int] = {}
+            for t in times:
+                key = datetime.fromisoformat(t).astimezone(local).date().isoformat()
+                per_day[key] = per_day.get(key, 0) + 1
+            avg = round(len(times) / len(per_day), 1) if per_day else None
+            mine = days.get(vac["id"], [])
+            upcoming = [UpcomingSession(date=(today + timedelta(days=i)).isoformat(), is_today=i == 0)
+                        for i in range(7) if (today + timedelta(days=i)).weekday() in mine]
+            result.append(VaccineSchedule(
+                vaccine_id=vac["id"], vaccine=vac["name"], doses_per_vial=vac["doses_per_vial"],
+                open_limit_hours=vac["open_limit_hours"], days=mine, next_sessions=upcoming,
+                avg_children_per_session=avg,
+                vials_per_session=max(1, math.ceil(avg / vac["doses_per_vial"])) if avg else None,
+                stock_vials=stocked.get(vac["id"], 0) if vac["id"] in ever_stocked else None,
+            ))
+    result.sort(key=lambda v: (not v.days, v.vaccine.lower()))
+    return Schedule(today=today.isoformat(), vaccines=result)
+
+
+@app.put("/api/schedule", response_model=VaccineSchedule, tags=["planner"])
+def set_schedule(req: ScheduleIn, tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60),
+                 scope: Scope = Depends(require_clinic)):
+    """Set which weekdays this hospital gives a vaccine. An empty list clears it."""
+    with db() as con:
+        if not con.execute("SELECT 1 FROM vaccines WHERE id = ?", (req.vaccine_id,)).fetchone():
+            raise HTTPException(404, f"No vaccine with id {req.vaccine_id}.")
+        if req.days:
+            con.execute("""INSERT INTO vaccine_days (clinic_id, vaccine_id, days, updated_by, updated_at)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT (clinic_id, vaccine_id) DO UPDATE SET
+                               days = excluded.days, updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
+                        (scope.clinic_id, req.vaccine_id, ",".join(map(str, req.days)), scope.user_id, to_iso(now_utc())))
+        else:
+            con.execute("DELETE FROM vaccine_days WHERE clinic_id = ? AND vaccine_id = ?", (scope.clinic_id, req.vaccine_id))
+    schedule = get_schedule(tz_offset, scope)
+    found = next((v for v in schedule.vaccines if v.vaccine_id == req.vaccine_id), None)
+    if found:
+        return found
+    vac_row = None
+    with db() as con:
+        vac_row = con.execute("SELECT * FROM vaccines WHERE id = ?", (req.vaccine_id,)).fetchone()
+    return VaccineSchedule(vaccine_id=vac_row["id"], vaccine=vac_row["name"], doses_per_vial=vac_row["doses_per_vial"],
+                           open_limit_hours=vac_row["open_limit_hours"], days=[], next_sessions=[],
+                           avg_children_per_session=None, vials_per_session=None, stock_vials=None)
 
 
 # =====================================================================
@@ -1930,7 +2149,7 @@ class WeeklyRecap(BaseModel):
     top_reason_share: int
     busiest_day: Optional[str]       # YYYY-MM-DD
     busiest_day_doses: int
-    clinic_days: int                 # days with any doses given or wasted
+    clinic_days: int                 # vaccination days: days doses were actually given
     clean_days: int                  # of those, days with zero waste
     top_vaccinator: Optional[str]
     top_vaccinator_doses: int
@@ -2021,8 +2240,8 @@ def weekly_recap(
         top_reason_share=round(top_reason[1] / week["wasted"] * 100) if top_reason and week["wasted"] else 0,
         busiest_day=busiest[0] if busiest and busiest[1]["given"] else None,
         busiest_day_doses=busiest[1]["given"] if busiest else 0,
-        clinic_days=len(per_day),
-        clean_days=sum(1 for v in per_day.values() if v["wasted"] == 0),
+        clinic_days=sum(1 for v in per_day.values() if v["given"] > 0),
+        clean_days=sum(1 for v in per_day.values() if v["given"] > 0 and v["wasted"] == 0),
         top_vaccinator=week["top_giver"]["name"] if week["top_giver"] else None,
         top_vaccinator_doses=week["top_giver"]["n"] if week["top_giver"] else 0,
         improving_weeks=streak,
@@ -2144,8 +2363,8 @@ def impact(tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60), scope: Scope = De
             if not dose_times:
                 continue
             vial_times = [r[0] for r in con.execute(
-                f"SELECT v.opened_at FROM vials v WHERE v.vaccine_id = ? AND v.opened_at >= ? AND {REAL}",
-                (vac["id"], since))]
+                f"SELECT v.opened_at FROM vials v WHERE v.vaccine_id = ? AND v.clinic_id = ? AND v.opened_at >= ? AND {REAL}",
+                (vac["id"], cid, since))]
             per_day: dict[str, int] = {}
             hours = [0] * 24
             for t in dose_times:
@@ -2172,14 +2391,14 @@ def impact(tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60), scope: Scope = De
             show_up = round(min(100.0, came / exp_total * 100)) if exp_total else None
 
             name = vac["name"]
-            advice = [f"On a typical {name} day you vaccinate about {round(avg_children)} "
+            advice = [f"At a typical {name} session you vaccinate about {round(avg_children)} "
                       f"child{'ren' if round(avg_children) != 1 else ''} and open {avg_vials:.1f} "
                       f"vial{'s' if round(avg_vials, 1) != 1 else ''} ({d} doses each)."]
             if not long_life and avg_vials > need + 0.2:
                 spare = avg_vials - need
-                advice.append(f"Booking all of a day's {name} children into the same time slot would need only "
-                              f"{need} vial{'s' if need != 1 else ''}: about {spare:.1f} fewer a day, "
-                              f"or {round(spare * d * days):,} doses over these {days} days.")
+                advice.append(f"Booking all of a session's {name} children into the same time slot would need only "
+                              f"{need} vial{'s' if need != 1 else ''}: about {spare:.1f} fewer each session, "
+                              f"or {round(spare * d * days):,} doses over these {days} sessions.")
             advice.append(f"Most {name} doses are given between {peak:02d}:00 and {peak + 2:02d}:00. "
                           f"Book children for that time.")
             if show_up is not None:
@@ -2343,7 +2562,7 @@ def clinics_overview(tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60), scope: 
     with db() as con:
         clinics = con.execute("SELECT id, name FROM clinics ORDER BY id").fetchall()
         staff = {r[0]: r[1] for r in con.execute("SELECT clinic_id, COUNT(*) FROM users WHERE role = 'staff' GROUP BY clinic_id")}
-        paces = {c["id"]: usage_per_day(con, c["id"]) for c in clinics}
+        paces = {c["id"]: clinic_paces(con, c["id"]) for c in clinics}
 
     summaries, stocks = [], {}
     for c in clinics:
@@ -2373,9 +2592,10 @@ def clinics_overview(tz_offset: int = Query(0, ge=-14 * 60, le=14 * 60), scope: 
                         continue
                     t_vac = next((v for v in stocks[taker["id"]].vaccines if v.vaccine_id == vac.vaccine_id), None)
                     t_stock = t_vac.vials_in_stock if t_vac else 0
-                    t_pace = paces[taker["id"]].get(vac.vaccine_id, 0)
+                    t_pace = paces[taker["id"]].get(vac.vaccine_id)
+                    t_use = t_pace.vials_until(b.days_to_expiry) if t_pace and t_pace.known() else 0
                     # How many more vials the taker would actually use before this lot expires
-                    need = max(math.floor(t_pace * b.days_to_expiry) - t_stock,
+                    need = max(math.floor(t_use) - t_stock,
                                (LOW_STOCK_VIALS - t_stock) if t_vac and t_vac.low_stock else 0)
                     if need > 0 and (best is None or need > best[1]):
                         best = (taker, need, t_vac is not None and t_vac.low_stock)
@@ -2543,7 +2763,7 @@ def seed_demo():
     now = now_utc()
 
     with db() as con:
-        for table in ("wastage", "doses", "vials", "stock_movements", "batches", "session_plans"):
+        for table in ("wastage", "doses", "vials", "stock_movements", "batches", "session_plans", "vaccine_days"):
             con.execute(f"DELETE FROM {table}")
 
         clinics = {r["code"]: r for r in con.execute("SELECT * FROM clinics")}
@@ -2565,9 +2785,14 @@ def seed_demo():
                     con.execute("""INSERT INTO staff_roster (clinic_id, staff_id, name, role, created_by, created_at, user_id)
                                    VALUES (?, ?, ?, 'staff', ?, ?, ?)""", (clinic["id"], staff_id, name, uid, to_iso(now), uid))
 
-        def seed_clinic(clinic, plan_for_day, waste_start, waste_improve, open_now, shelf):
+        def seed_clinic(clinic, plan_for_day, waste_start, waste_improve, open_now, shelf, schedule):
             staff = [r["id"] for r in con.execute(
                 "SELECT id FROM users WHERE clinic_id = ? AND role = 'staff'", (clinic["id"],))]
+            # Vaccination days: each vaccine is only given on its own days
+            con.execute("DELETE FROM vaccine_days WHERE clinic_id = ?", (clinic["id"],))
+            for name, days in schedule.items():
+                con.execute("INSERT INTO vaccine_days (clinic_id, vaccine_id, days, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            (clinic["id"], vaccines[name]["id"], ",".join(map(str, days)), staff[0], to_iso(now)))
 
             def add_vial(vac, opened, given, discard_reason=None, notes=None):
                 expires = opened + timedelta(hours=vac["open_limit_hours"])
@@ -2602,7 +2827,7 @@ def seed_demo():
                 progress = 1 - back / DEMO_DAYS
                 for name, count in plan_for_day():
                     vac = vaccines.get(name)
-                    if not vac or count == 0:
+                    if not vac or count == 0 or day.weekday() not in schedule.get(name, range(5)):
                         continue
                     given_that_day = 0
                     for _ in range(count):
@@ -2656,7 +2881,8 @@ def seed_demo():
                    ("BCG", "BCG-23988", SII, 18, 3),          # expires soon: use first
                    ("Measles-Rubella", "MR-55120", SII, 95, 3),  # low stock
                    ("Yellow Fever", "YF-80211", SANOFI, 16, 12),  # some won't be used in time
-                   ("Yellow Fever", "YF-79004", SANOFI, -5, 2)])  # expired: remove
+                   ("Yellow Fever", "YF-79004", SANOFI, -5, 2)],  # expired: remove
+            schedule={"BCG": [1, 3], "Measles-Rubella": [1, 3], "Yellow Fever": [3]})   # Tue & Thu; YF Thursdays
         # Practice Hospital B: better organised, lower wastage; low on Yellow Fever, too much Measles-Rubella
         seed_clinic(
             urban,
@@ -2666,7 +2892,8 @@ def seed_demo():
             open_now=[("BCG", 2.0, 9), ("Yellow Fever", 4.6, 7)],
             shelf=[("BCG", "BCG-24117", SII, 140, 11),
                    ("Measles-Rubella", "MR-55204", SII, 10, 12),  # won't be used in time
-                   ("Yellow Fever", "YF-80211", SANOFI, 16, 1)])  # low stock
+                   ("Yellow Fever", "YF-80211", SANOFI, 16, 1)],  # low stock
+            schedule={"BCG": [0, 2], "Measles-Rubella": [2], "Yellow Fever": [0, 2]})   # Mon & Wed
 
         counts = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("vials", "doses", "wastage")}
     print(f"Demo data ready for 2 practice hospitals: {counts['vials']} vials, {counts['doses']} doses, {counts['wastage']} discards.")
@@ -2681,23 +2908,37 @@ DEMO_SERVER = os.environ.get("WASTELESS_DEMO") == "1"
 
 @app.get("/api/demo", tags=["demo"])
 def demo_status():
-    return {"reset_allowed": DEMO_SERVER}
+    return {"clear_allowed": DEMO_SERVER}
 
 
-@app.post("/api/demo/reset", tags=["demo"])
-def demo_reset(scope: Scope = Depends(require_manager)):
-    """Managers on a demo server: refill the demo data (the 'open right now' vials start fresh)."""
+def clear_clinic_records(con, clinic_id: int) -> dict:
+    """Delete one hospital's vials, doses, discards, stock and plans. Accounts, vaccines and vaccination days stay."""
+    vials = "SELECT id FROM vials WHERE clinic_id = ?"
+    batches = "SELECT id FROM batches WHERE clinic_id = ?"
+    counts = {
+        "discards": con.execute(f"DELETE FROM wastage WHERE vial_id IN ({vials})", (clinic_id,)).rowcount,
+        "doses": con.execute(f"DELETE FROM doses WHERE vial_id IN ({vials})", (clinic_id,)).rowcount,
+    }
+    con.execute(f"DELETE FROM stock_movements WHERE batch_id IN ({batches})", (clinic_id,))
+    counts["vials"] = con.execute("DELETE FROM vials WHERE clinic_id = ?", (clinic_id,)).rowcount
+    counts["batches"] = con.execute("DELETE FROM batches WHERE clinic_id = ?", (clinic_id,)).rowcount
+    con.execute("DELETE FROM session_plans WHERE clinic_id = ?", (clinic_id,))
+    return counts
+
+
+@app.post("/api/demo/clear", tags=["demo"])
+def demo_clear(scope: Scope = Depends(require_manager)):
+    """Managers on a practice server: wipe the records of the hospital they're looking at, to start fresh."""
     if not DEMO_SERVER:
-        raise HTTPException(403, "Demo reset is switched off on this server.")
-    seed_demo()
-    return {"message": "Demo data refreshed."}
+        raise HTTPException(403, "Clearing records is switched off on this server.")
+    with db() as con:
+        counts = clear_clinic_records(con, scope.clinic_id)
+    return {"message": f"{scope.clinic_name} is now empty: removed {counts['vials']} vials, {counts['doses']} doses, "
+                       f"{counts['discards']} discards and {counts['batches']} stock batches."}
 
 
-if DEMO_SERVER:
-    with db() as _con:
-        _empty = _con.execute("SELECT COUNT(*) FROM vials").fetchone()[0] == 0
-    if _empty:
-        seed_demo()
+# Note: the server never fills in sample records by itself any more. Hospitals start empty and
+# staff record everything. (For local testing only: `python main.py demo` still loads sample history.)
 
 
 def add_manager(name: str, email: str, password: str) -> None:
