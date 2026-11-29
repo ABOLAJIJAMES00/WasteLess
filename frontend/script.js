@@ -45,7 +45,8 @@ const ICONS = {
 // While the backend isn't ready, USE_MOCK = true uses mockSimulate() from mock-data.js.
 // When the API works, change USE_MOCK to false and put the backend address in API_BASE.
 const USE_MOCK = false;
-const API_BASE = "http://localhost:8000";        // where the backend runs
+// Where the backend runs: set in config.js (falls back to your laptop)
+const API_BASE = (typeof BACKEND_URL !== "undefined" ? BACKEND_URL : "http://localhost:8000").replace(/\/+$/, "");
 const API_URL = API_BASE + "/api/simulate";
 const VIAL_REFRESH_SECONDS = 30;                 // reload vials from the backend this often
 const CURRENCY = "$";                            // shown before prices and costs; change to "₦", "KSh", ...
@@ -1694,3 +1695,187 @@ async function loadClinicList() {
   loadOverview();
 })();
 
+
+
+// ================== 20. STAFF ACCESS (managers, Clinics page) ==================
+// Only pre-registered staff can get in: add them here, give them the one-time code,
+// remove their access when they leave.
+(function () {
+  if (USE_MOCK || !currentUser || currentUser.role !== "manager") return;
+  const anchor = document.querySelector("#cl-transfers");
+  if (!anchor) return;
+  anchor.closest(".card").insertAdjacentHTML("afterend", `
+    <div class="card off-page" data-page="clinics">
+      <h2>Staff access</h2>
+      <p class="muted im-intro">Only people on this list can sign in. Add a staff member, then give them their staff ID and activation code. They use it once to set their own password.</p>
+      <form id="ro-form" class="inline-form">
+        <label>Full name
+          <input type="text" id="ro-name" maxlength="100" placeholder="e.g. Ada Obi" />
+        </label>
+        <label>Staff ID (optional)
+          <input type="text" id="ro-staff" maxlength="20" placeholder="made for you if empty" />
+        </label>
+        <label>Clinic
+          <select id="ro-clinic"></select>
+        </label>
+        <label>Role
+          <select id="ro-role"><option value="staff">Staff (nurse)</option><option value="manager">Manager</option></select>
+        </label>
+        <button type="submit" class="btn" id="ro-btn">Add and get code</button>
+      </form>
+      <p class="form-msg" id="ro-msg"></p>
+      <div id="ro-code" class="ro-code hidden"></div>
+      <div id="ro-list"></div>
+    </div>`);
+
+  const msg = document.querySelector("#ro-msg");
+  const say = (text, kind) => { msg.textContent = text; msg.className = "form-msg " + (kind || ""); };
+  const STATUS = {
+    waiting: ["Waiting to activate", "ok"], expired: ["Code expired", "low"],
+    active: ["Active", "good"], removed: ["Access removed", "low"]
+  };
+
+  function showCode(r) {
+    const box = document.querySelector("#ro-code");
+    const until = new Date(r.expires_at).toLocaleDateString([], { day: "numeric", month: "long" });
+    box.innerHTML = `
+      <p>Give these to <strong>${escapeHtml(r.entry.name)}</strong> (${escapeHtml(r.entry.clinic)}). The code works once, until ${until}.</p>
+      <div class="ro-code-values">
+        <div><span>Staff ID</span><strong>${escapeHtml(r.entry.staff_id)}</strong></div>
+        <div><span>Activation code</span><strong>${escapeHtml(r.activation_code)}</strong></div>
+      </div>
+      <p class="muted">This code is shown only now. If it's lost, use "New code" below.</p>`;
+    box.classList.remove("hidden");
+  }
+
+  async function loadRoster() {
+    try {
+      const clinics = await loadClinicList();
+      const select = document.querySelector("#ro-clinic");
+      if (!select.options.length) {
+        select.innerHTML = clinics.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+        select.value = String(viewingClinicId() || currentUser.clinic_id);
+      }
+      const rows = await api("/api/roster");
+      document.querySelector("#ro-list").innerHTML = `
+        <div class="table-wrap"><table class="table ro-table">
+          <thead><tr><th>Name</th><th>Staff ID</th><th>Clinic</th><th>Role</th><th>Status</th><th></th></tr></thead>
+          <tbody>${rows.map(r => {
+            const [label, tone] = STATUS[r.status];
+            const actions = [];
+            if (r.status === "waiting" || r.status === "expired") actions.push(`<button class="btn btn-small btn-ghost" data-ro-code="${r.id}">New code</button>`);
+            if (r.status === "waiting" || (r.status === "active" && r.email !== currentUser.email))
+              actions.push(`<button class="btn btn-small btn-discard" data-ro-remove="${r.id}">${r.status === "active" ? "Remove access" : "Cancel"}</button>`);
+            if (r.status === "removed") actions.push(`<button class="btn btn-small btn-ghost" data-ro-restore="${r.id}">Restore</button>`);
+            return `<tr>
+              <td><strong>${escapeHtml(r.name)}</strong>${r.email ? `<br><span class="muted">${escapeHtml(r.email)}</span>` : ""}</td>
+              <td>${escapeHtml(r.staff_id)}</td>
+              <td>${escapeHtml(r.clinic)}</td>
+              <td>${r.role === "manager" ? "Manager" : "Staff"}</td>
+              <td><span class="pill ${tone}">${label}</span></td>
+              <td class="ro-actions">${actions.join("")}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table></div>`;
+    } catch (error) {
+      say(error.message, "error");
+    }
+  }
+
+  document.querySelector("#ro-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const name = document.querySelector("#ro-name").value.trim();
+    if (name.length < 2) return say("Type the staff member's full name.", "error");
+    const button = document.querySelector("#ro-btn");
+    button.disabled = true;
+    try {
+      const r = await api("/api/roster", { method: "POST", body: {
+        name, staff_id: document.querySelector("#ro-staff").value.trim() || null,
+        clinic_id: Number(document.querySelector("#ro-clinic").value), role: document.querySelector("#ro-role").value } });
+      say(`Added ${r.entry.name}.`, "ok");
+      showCode(r);
+      document.querySelector("#ro-name").value = "";
+      document.querySelector("#ro-staff").value = "";
+      await loadRoster();
+    } catch (error) {
+      say(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.querySelector("#ro-list").addEventListener("click", async event => {
+    const code = event.target.closest("[data-ro-code]");
+    const remove = event.target.closest("[data-ro-remove]");
+    const restore = event.target.closest("[data-ro-restore]");
+    try {
+      if (code) {
+        const r = await api(`/api/roster/${code.dataset.roCode}/new-code`, { method: "POST" });
+        say(`New code for ${r.entry.name}. The old one no longer works.`, "ok");
+        showCode(r);
+      } else if (remove) {
+        const r = await api(`/api/roster/${remove.dataset.roRemove}/remove`, { method: "POST" });
+        say(r.user_id ? `${r.name} can no longer sign in. Their records are kept.` : `${r.name}'s code was cancelled.`, "ok");
+        document.querySelector("#ro-code").classList.add("hidden");
+      } else if (restore) {
+        const r = await api(`/api/roster/${restore.dataset.roRestore}/restore`, { method: "POST" });
+        say(`${r.name} can sign in again.`, "ok");
+      } else {
+        return;
+      }
+      await loadRoster();
+    } catch (error) {
+      say(error.message, "error");
+    }
+  });
+
+  document.addEventListener("click", event => {
+    if (event.target.closest('[data-tab="clinics"]')) loadRoster();
+  });
+  loadRoster();
+})();
+
+
+// ================== 21. DEMO SERVER: "Reset demo data" (managers) ==================
+// Only shows when the backend runs with WASTELESS_DEMO=1. Handy right before presenting.
+(async function () {
+  if (USE_MOCK || !currentUser || currentUser.role !== "manager") return;
+  let status;
+  try { status = await api("/api/demo"); } catch (error) { return; }
+  if (!status.reset_allowed) return;
+  const anchor = document.querySelector("#cl-list");
+  if (!anchor) return;
+  anchor.closest(".card").insertAdjacentHTML("beforebegin", `
+    <div class="card off-page" data-page="clinics" id="demo-card">
+      <div class="card-head">
+        <div>
+          <h2>Demo data</h2>
+          <p class="muted im-intro">Refills both demo clinics with fresh history and vials opened "right now". Use it just before presenting.</p>
+        </div>
+        <button class="btn btn-small btn-discard" id="demo-reset">Reset demo data</button>
+      </div>
+      <p class="form-msg" id="demo-msg"></p>
+    </div>`);
+  if (document.querySelector('[data-page="clinics"]:not(.off-page)')) document.querySelector("#demo-card").classList.remove("off-page");
+  const button = document.querySelector("#demo-reset");
+  let armed = false;
+  button.addEventListener("click", async () => {
+    if (!armed) {   // two clicks, so nobody wipes the demo by accident
+      armed = true;
+      button.textContent = "Click again to confirm";
+      setTimeout(() => { armed = false; button.textContent = "Reset demo data"; }, 5000);
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api("/api/demo/reset", { method: "POST" });
+      document.querySelector("#demo-msg").textContent = "Demo data refreshed. Reloading…";
+      document.querySelector("#demo-msg").className = "form-msg ok";
+      setTimeout(() => window.location.reload(), 800);
+    } catch (error) {
+      document.querySelector("#demo-msg").textContent = error.message;
+      document.querySelector("#demo-msg").className = "form-msg error";
+      button.disabled = false;
+    }
+  });
+})();
