@@ -75,37 +75,32 @@
         <button type="button" class="btn-outline" id="demo-btn">Try demo account</button>
 
         <p class="demo-note">Demo nurse: demo@wasteless.org / demo1234 · Demo manager: manager@wasteless.org / demo1234</p>
-        <p class="switch-note">New here? <a href="#" id="show-signup">Create an account</a></p>
+        <p class="switch-note">First time here? <a href="#" id="show-signup">Activate your account</a></p>
         </div>
 
-        <!-- ===== CREATE ACCOUNT (hidden until "Create an account" is clicked) ===== -->
+        <!-- ===== ACTIVATE ACCOUNT (first sign-in for pre-registered staff) ===== -->
         <div id="signup-view" class="hidden">
-          <h2>Create your account</h2>
-          <p class="subtitle">You'll need your clinic's code. Ask your clinic manager for it.</p>
+          <h2>Activate your account</h2>
+          <p class="subtitle">Your clinic manager registers you first and gives you a staff ID and a one-time activation code.</p>
 
           <form id="signup-form" novalidate>
             <div class="field">
-              <label for="su-name">Full name</label>
-              <input type="text" id="su-name" placeholder="e.g. Tunde Ade" autocomplete="name" />
+              <label for="su-staff">Staff ID</label>
+              <input type="text" id="su-staff" placeholder="e.g. STF-203" maxlength="20" autocomplete="username" />
               <p class="error"></p>
             </div>
             <div class="field">
-              <label for="su-email">Email</label>
+              <label for="su-code">Activation code</label>
+              <input type="text" id="su-code" placeholder="e.g. K7QM-3FXA" maxlength="20" autocomplete="one-time-code" />
+              <p class="error"></p>
+            </div>
+            <div class="field">
+              <label for="su-email">Your email</label>
               <input type="email" id="su-email" placeholder="e.g. nurse@clinic.org" autocomplete="email" />
               <p class="error"></p>
             </div>
             <div class="field">
-              <label for="su-staff">Staff ID <span class="optional">(optional, we'll make one if empty)</span></label>
-              <input type="text" id="su-staff" placeholder="e.g. NUR-014" maxlength="20" />
-              <p class="error"></p>
-            </div>
-            <div class="field">
-              <label for="su-code">Clinic code</label>
-              <input type="text" id="su-code" placeholder="e.g. WL-RURAL-01" autocomplete="off" />
-              <p class="error"></p>
-            </div>
-            <div class="field">
-              <label for="su-password">Password <span class="optional">(at least 8 characters)</span></label>
+              <label for="su-password">Choose a password <span class="optional">(at least 8 characters)</span></label>
               <input type="password" id="su-password" autocomplete="new-password" />
               <p class="error"></p>
             </div>
@@ -115,7 +110,7 @@
               <p class="error"></p>
             </div>
 
-            <button type="submit" class="btn-primary" id="signup-btn">Create account</button>
+            <button type="submit" class="btn-primary" id="signup-btn">Activate and log in</button>
           </form>
 
           <p class="switch-note">Already have an account? <a href="#" id="show-login">Log in</a></p>
@@ -125,6 +120,7 @@
 
   </div>
 
+  <script src="config.js"></script>
   <script src="mock-data.js"></script>
   <script src="login.js"></script>
 </body>
