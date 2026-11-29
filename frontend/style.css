@@ -580,3 +580,36 @@ h2 { font-size: 15px; color: var(--primary); margin-bottom: 14px; }
 }
 .recap-swipe { display: none; font-size: 12px; margin-top: 6px; text-align: right; }
 @media (max-width: 760px) { .recap-swipe { display: block; } }
+
+/* ===== Vaccination days ===== */
+.days-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
+            padding: 12px 0; border-bottom: 1px solid var(--border); }
+.days-row:last-child { border-bottom: none; }
+.days-name { display: flex; flex-direction: column; gap: 2px; min-width: 160px; }
+.days-name .muted { font-size: 12px; }
+.days-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.day-chip { min-width: 44px; height: 36px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border);
+            background: #fff; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.day-chip:hover { border-color: var(--primary-light); color: var(--primary); }
+.day-chip.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.day-chip:disabled { opacity: 0.6; cursor: wait; }
+.days-add { margin-top: 14px; grid-template-columns: minmax(180px, 320px) auto; justify-content: start; }
+
+/* ===== Home: coming-up sessions ===== */
+#sessions-card { margin-bottom: 20px; }
+#sessions-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+#sessions-list .empty-note { grid-column: 1 / -1; }
+.ss-day { border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+.ss-day.today { border-color: var(--primary-light); background: var(--primary-soft); }
+.ss-day h3 { font-size: 14px; color: var(--primary); margin-bottom: 8px; }
+.ss-day ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ss-day li { font-size: 14px; line-height: 1.4; }
+.ss-day li .muted { display: block; font-size: 12px; }
+.ss-warn { display: inline-block; margin-top: 3px; font-size: 11px; font-weight: 700; color: var(--red);
+           background: #fdecec; border-radius: 999px; padding: 2px 8px; }
+@media (max-width: 760px) {
+  .days-row { flex-direction: column; align-items: flex-start; }
+  .day-chip { min-width: 40px; }
+  .days-add { grid-template-columns: 1fr auto; }
+}
+#demo-clear { white-space: nowrap; }
