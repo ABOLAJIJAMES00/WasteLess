@@ -48,6 +48,7 @@ Pages: **Home**, **Open Vials** (planner + vials), **Stock**, **Wastage**, **Imp
 ```
 WasteLess/
 ├── frontend/
+│   ├── config.js                           where the backend runs (the one line to change online)
 │   ├── login.html, login.css, login.js     log in / activate your account
 │   ├── index.html, style.css, script.js    the dashboard (all pages)
 │   ├── mock-data.js                        old sample-data mode (not used with the backend)
@@ -55,7 +56,9 @@ WasteLess/
 └── backend/
     ├── main.py                             the API: database, access, vials, stock, planner, reports, clinics
     ├── optimizer.py                        the impact simulation
-    └── requirements.txt
+    ├── requirements.txt
+    ├── Procfile                            how hosting services start the server
+    └── .python-version                     Python version for hosting services
 ```
 
 ---
@@ -103,17 +106,26 @@ demo (the "open right now" vials are timed from that moment), never on real data
 
 ## Deploying online
 
-The frontend is static files, and the backend is one Python app.
+The frontend is static files (e.g. **Vercel**); the backend is one Python app (e.g. **Railway**).
 
-1. **Backend:** host it on any service that runs Python (start command:
-   `uvicorn main:app --host 0.0.0.0 --port $PORT`). Set the `WASTELESS_SECRET` environment variable
-   to a long random value. Use storage that persists between restarts for `wasteless.db`.
-2. **Frontend:** host the `frontend/` folder on any static host.
-3. **Point the frontend at the backend.** Change the address in two files:
-   - `frontend/script.js`: `const API_BASE = "https://your-backend-address";`
-   - `frontend/login.js`: `LOGIN_URL` and `ACTIVATE_URL` → `https://your-backend-address/api/...`
-4. **Lock down CORS:** in `backend/main.py`, change `allow_origins=["*"]` to your frontend's address.
-5. Don't run `python main.py demo` on the live server, and remove or change the demo accounts.
+**Backend (Railway):** root directory `backend`; it starts with the `Procfile`. Add a **volume** mounted at
+`/data` and set these variables:
+
+| Variable | Value |
+|---|---|
+| `WASTELESS_SECRET` | a long random value (signs login tokens) |
+| `WASTELESS_DB` | `/data/wasteless.db` (keeps the database on the volume) |
+| `WASTELESS_FRONTEND_URL` | your frontend's address, e.g. `https://wasteless.vercel.app` |
+| `WASTELESS_DEMO` | `1` only for a demo server (fills demo data; managers get "Reset demo data") |
+
+**Frontend (Vercel):** root directory `frontend`, framework "Other", no build command. Put the backend's
+address in **`frontend/config.js`**:
+```js
+const BACKEND_URL = "https://your-backend.up.railway.app";
+```
+
+For real use: leave `WASTELESS_DEMO` unset and create the first manager with
+`python main.py add-manager ...` on the server.
 
 ---
 
