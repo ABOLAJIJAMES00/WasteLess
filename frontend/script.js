@@ -199,6 +199,7 @@ function fromApi(v) {
   return {
     id: v.id,
     vial_id: `${v.vaccine_name} · ${v.lot_number}`,
+    vaccine: v.vaccine_name,
     doses_remaining: v.doses_left,
     doses_total: v.doses_total,
     status: "active",
@@ -308,7 +309,7 @@ function renderVials() {
         <span class="timer">${usedUp ? "--:--:--" : formatTime(msLeft)}</span>
       </div>
       ${v.opened_at ? `<p class="vial-meta">Opened ${clockTime(v.opened_at)} by ${escapeHtml(v.opened_by)}</p>` : ""}
-      ${v.limit_hours > 24 ? `<p class="vial-meta vial-keep">Can be used for ${limitText(Math.round(v.limit_hours))}: keep at 2–8 °C, discard sooner if the VVM changes or contamination is suspected.</p>` : ""}
+      ${v.limit_hours > 24 ? `<p class="vial-meta vial-keep">Can be used for ${limitText(Math.round(v.limit_hours))}: keep at 2–8 °C, discard sooner if the VVM changes or contamination is suspected.${usedUp || expired ? "" : nextSessionNote(v)}</p>` : ""}
       <div class="progress"><div class="progress-fill" style="width:${percentLeft}%"></div></div>
       <div class="vial-bottom">
         <span>${v.doses_remaining} of ${v.doses_total} doses left</span>
@@ -1832,45 +1833,55 @@ async function loadClinicList() {
 })();
 
 
-// ================== 21. DEMO SERVER: "Reset demo data" (managers) ==================
-// Only shows when the backend runs with WASTELESS_DEMO=1. Handy right before presenting.
+// ================== 21. PRACTICE SERVER: "Clear this hospital's records" (managers) ==================
+// Hospitals start empty and staff record everything themselves. On the practice server
+// (WASTELESS_DEMO=1) a manager can wipe the hospital they're looking at, to start again.
 (async function () {
   if (USE_MOCK || !currentUser || currentUser.role !== "manager") return;
   let status;
   try { status = await api("/api/demo"); } catch (error) { return; }
-  if (!status.reset_allowed) return;
+  if (!status.clear_allowed) return;
   const anchor = document.querySelector("#cl-list");
   if (!anchor) return;
+  let clinicName = "this hospital";
+  try {
+    const clinics = await api("/api/clinics");
+    const id = viewingClinicId();
+    const found = clinics.find(c => c.id === id) || clinics.find(c => c.id === currentUser.clinic_id);
+    if (found) clinicName = found.name;
+  } catch (error) { /* keep the general wording */ }
   anchor.closest(".card").insertAdjacentHTML("beforebegin", `
     <div class="card off-page" data-page="clinics" id="demo-card">
       <div class="card-head">
         <div>
-          <h2>Demo data</h2>
-          <p class="muted im-intro">Refills both demo clinics with fresh history and vials opened "right now". Use it just before presenting.</p>
+          <h2>Start fresh</h2>
+          <p class="muted im-intro">Deletes every vial, dose, discard, stock batch and plan recorded at <strong>${escapeHtml(clinicName)}</strong>. Staff accounts, vaccines and vaccination days stay. The other hospital isn't touched. To clear the other one, switch to it first.</p>
         </div>
-        <button class="btn btn-small btn-discard" id="demo-reset">Reset demo data</button>
+        <button class="btn btn-small btn-discard" id="demo-clear">Clear this hospital's records</button>
       </div>
       <p class="form-msg" id="demo-msg"></p>
     </div>`);
   if (document.querySelector('[data-page="clinics"]:not(.off-page)')) document.querySelector("#demo-card").classList.remove("off-page");
-  const button = document.querySelector("#demo-reset");
+  const button = document.querySelector("#demo-clear");
+  const label = button.textContent;
   let armed = false;
   button.addEventListener("click", async () => {
-    if (!armed) {   // two clicks, so nobody wipes the demo by accident
+    if (!armed) {   // two clicks, so nobody wipes a hospital by accident
       armed = true;
-      button.textContent = "Click again to confirm";
-      setTimeout(() => { armed = false; button.textContent = "Reset demo data"; }, 5000);
+      button.textContent = "Click again to delete everything";
+      setTimeout(() => { armed = false; button.textContent = label; }, 5000);
       return;
     }
     button.disabled = true;
+    const msg = document.querySelector("#demo-msg");
     try {
-      await api("/api/demo/reset", { method: "POST" });
-      document.querySelector("#demo-msg").textContent = "Demo data refreshed. Reloading…";
-      document.querySelector("#demo-msg").className = "form-msg ok";
-      setTimeout(() => window.location.reload(), 800);
+      const r = await api("/api/demo/clear", { method: "POST" });
+      msg.textContent = r.message + " Reloading…";
+      msg.className = "form-msg ok";
+      setTimeout(() => window.location.reload(), 1200);
     } catch (error) {
-      document.querySelector("#demo-msg").textContent = error.message;
-      document.querySelector("#demo-msg").className = "form-msg error";
+      msg.textContent = error.message;
+      msg.className = "form-msg error";
       button.disabled = false;
     }
   });
@@ -2095,7 +2106,7 @@ function attachVaccinePicker(input) {
 
     // 7. Clean days
     if (r.clinic_days) {
-      cards.push(storyCard(`${r.clean_days} of ${r.clinic_days}`, "working days had zero waste.", "light"));
+      cards.push(storyCard(`${r.clean_days} of ${r.clinic_days}`, "vaccination days had zero waste.", "light"));
     }
 
     // 8. Why
@@ -2117,4 +2128,184 @@ function attachVaccinePicker(input) {
     if (event.target.closest('[data-tab="home"]')) load();
   });
   load();
+})();
+
+
+// ================== 24. VACCINATION DAYS ==================
+// GET/PUT /api/schedule. Hospitals don't vaccinate every day, so staff tick the days each vaccine
+// is given. Days use 0 = Monday ... 6 = Sunday (the same numbers as the backend).
+const DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+let scheduleData = null;           // last GET /api/schedule answer
+const weekdayOf = date => (date.getDay() + 6) % 7;   // JavaScript's Sunday = 0 -> our Monday = 0
+
+function daysFor(vaccineName) {
+  if (!scheduleData || !vaccineName) return [];
+  const found = scheduleData.vaccines.find(v => v.vaccine.toLowerCase() === vaccineName.toLowerCase());
+  return found ? found.days : [];
+}
+
+// The first vaccination day after today (a Date at 8 a.m.), or null if no days are set
+function nextSessionAfterToday(vaccineName) {
+  const days = daysFor(vaccineName);
+  if (!days.length) return null;
+  for (let i = 1; i <= 7; i++) {
+    const d = new Date();
+    d.setDate(d.getDate() + i);
+    d.setHours(8, 0, 0, 0);
+    if (days.includes(weekdayOf(d))) return d;
+  }
+  return null;
+}
+
+// Extra line on long-life (e.g. 28-day) open vials: can it be kept for the next session?
+function nextSessionNote(v) {
+  const next = nextSessionAfterToday(v.vaccine);
+  if (!next) return "";
+  const when = next.toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" });
+  return next.getTime() < v.expiresAt
+    ? ` <strong>Keep it for your next ${escapeHtml(v.vaccine)} session on ${when}.</strong>`
+    : ` <strong>It runs out before your next ${escapeHtml(v.vaccine)} session (${when}), so use what you can now.</strong>`;
+}
+
+const daysText = days => days.length === 7 ? "Every day"
+  : days.length ? days.map(d => DAY_SHORT[d]).join(", ") : "Not set: WasteLess assumes any day";
+
+async function loadSchedule() {
+  if (USE_MOCK) return;
+  try {
+    scheduleData = await api(`/api/schedule?tz_offset=${-new Date().getTimezoneOffset()}`);
+    renderDays();
+    renderSessions();
+    if (typeof renderVials === "function") renderVials();   // refresh the "next session" notes
+  } catch (error) {
+    const box = document.querySelector("#days-list");
+    if (box) box.innerHTML = `<p class="form-msg error">Couldn't load vaccination days. ${escapeHtml(error.message)}</p>`;
+  }
+}
+
+// ---- Open Vials page: the day chips ----
+const extraRows = new Set();   // vaccines added with "Add" that have no days ticked yet
+
+function renderDays() {
+  const box = document.querySelector("#days-list");
+  if (!box || !scheduleData) return;
+  const rows = scheduleData.vaccines.slice();
+  extraRows.forEach(id => {
+    if (!rows.some(r => r.vaccine_id === id)) {
+      const v = vaccineList.find(x => x.id === id);
+      if (v) rows.push({ vaccine_id: v.id, vaccine: v.name, days: [] });
+    }
+  });
+  if (rows.length === 0) {
+    box.innerHTML = `<p class="empty-note">No vaccines yet. Add the vaccines your hospital gives below, then tick their days.</p>`;
+    return;
+  }
+  box.innerHTML = rows.map(v => `
+    <div class="days-row" data-vaccine-id="${v.vaccine_id}">
+      <div class="days-name">
+        <strong>${escapeHtml(v.vaccine)}</strong>
+        <span class="muted">${daysText(v.days)}</span>
+      </div>
+      <div class="days-chips" role="group" aria-label="${escapeHtml(v.vaccine)} vaccination days">
+        ${DAY_SHORT.map((name, d) => `<button type="button" class="day-chip${v.days.includes(d) ? " on" : ""}" data-day="${d}" aria-pressed="${v.days.includes(d)}">${name}</button>`).join("")}
+      </div>
+    </div>`).join("");
+}
+
+(function () {
+  const card = document.querySelector("#days-card");
+  if (!card) return;
+  if (USE_MOCK) { card.classList.add("hidden"); return; }
+  const msg = document.querySelector("#dy-msg");
+  const say = (text, kind) => { msg.textContent = text; msg.className = "form-msg " + (kind || ""); };
+
+  document.querySelector("#days-list").addEventListener("click", async event => {
+    const chip = event.target.closest(".day-chip");
+    if (!chip) return;
+    const row = chip.closest(".days-row");
+    const id = Number(row.dataset.vaccineId);
+    chip.classList.toggle("on");                       // show the change straight away
+    const days = [...row.querySelectorAll(".day-chip.on")].map(c => Number(c.dataset.day));
+    row.querySelectorAll(".day-chip").forEach(c => (c.disabled = true));
+    try {
+      await api(`/api/schedule?tz_offset=${-new Date().getTimezoneOffset()}`, { method: "PUT", body: { vaccine_id: id, days } });
+      if (days.length) extraRows.delete(id); else extraRows.add(id);
+      const name = row.querySelector("strong").textContent;
+      say(days.length ? `Saved: ${name} on ${days.map(d => DAY_SHORT[d]).join(", ")}.` : `Cleared the days for ${name}.`, "ok");
+      await loadSchedule();
+      if (typeof loadStock === "function") loadStock();   // warnings now count only these days
+      if (typeof loadPlan === "function") loadPlan();
+    } catch (error) {
+      chip.classList.toggle("on");
+      row.querySelectorAll(".day-chip").forEach(c => (c.disabled = false));
+      say(error.message, "error");
+    }
+  });
+
+  document.querySelector("#days-add").addEventListener("submit", event => {
+    event.preventDefault();
+    const input = document.querySelector("#dy-vaccine");
+    const name = input.value.trim();
+    if (!name) return say("Type or pick a vaccine first.", "error");
+    const vaccine = findVaccine(name);
+    if (!vaccine) return say(`"${name}" isn't in your vaccine list yet. Add it when you record a delivery or open a vial.`, "error");
+    if (scheduleData && scheduleData.vaccines.some(v => v.vaccine_id === vaccine.id)) {
+      say(`${vaccine.name} is already in the list. Tick its days above.`, "ok");
+    } else {
+      extraRows.add(vaccine.id);
+      renderDays();
+      say(`Now tick the days ${vaccine.name} is given.`, "ok");
+    }
+    input.value = "";
+  });
+
+  attachVaccinePicker(document.querySelector("#dy-vaccine"));
+})();
+
+// ---- Home page: the next sessions ----
+function renderSessions() {
+  const box = document.querySelector("#sessions-list");
+  if (!box || !scheduleData) return;
+  const byDate = {};
+  scheduleData.vaccines.forEach(v => v.next_sessions.forEach(s => {
+    (byDate[s.date] = byDate[s.date] || []).push(v);
+  }));
+  const dates = Object.keys(byDate).sort();
+  if (dates.length === 0) {
+    box.innerHTML = `<p class="empty-note">Tick the days your hospital gives each vaccine (Open Vials page) and the next sessions show up here, with how many vials to get ready.</p>`;
+    return;
+  }
+  box.innerHTML = dates.slice(0, 4).map(date => {
+    const isToday = date === scheduleData.today;
+    const label = isToday ? "Today" : new Date(date + "T12:00:00").toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" });
+    const items = byDate[date].map(v => {
+      let line = v.avg_children_per_session
+        ? `about ${Math.round(v.avg_children_per_session)} children usually come · get ${plural(v.vials_per_session, "vial")} ready`
+        : "no history yet: plan from your booking list";
+      let warn = "";
+      if (v.stock_vials !== null && v.vials_per_session && v.stock_vials < v.vials_per_session) {
+        warn = `<span class="ss-warn">Only ${plural(v.stock_vials, "vial")} in stock</span>`;
+      }
+      return `<li><strong>${escapeHtml(v.vaccine)}</strong> <span class="muted">${line}</span> ${warn}</li>`;
+    }).join("");
+    return `<div class="ss-day${isToday ? " today" : ""}"><h3>${label}</h3><ul>${items}</ul></div>`;
+  }).join("");
+}
+
+(function () {
+  const link = document.querySelector("#sessions-edit");
+  if (USE_MOCK) {
+    const card = document.querySelector("#sessions-card");
+    if (card) card.classList.add("hidden");
+    return;
+  }
+  if (link) link.addEventListener("click", event => {
+    event.preventDefault();
+    showPage("vials");
+    document.querySelector("#days-card").scrollIntoView({ behavior: "smooth" });
+  });
+  document.addEventListener("click", event => {
+    if (event.target.closest('[data-tab="home"], [data-tab="vials"]')) loadSchedule();
+  });
+  loadSchedule();
 })();
