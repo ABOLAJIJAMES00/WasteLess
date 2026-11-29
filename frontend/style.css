@@ -529,3 +529,54 @@ h2 { font-size: 15px; color: var(--primary); margin-bottom: 14px; }
   .cl-suggest, .cl-clinic-top { flex-direction: column; align-items: flex-start; }
 }
 
+
+/* ===== Staff access (managers) ===== */
+.ro-code { margin: 12px 0 4px; padding: 16px; border-radius: 12px; background: var(--primary-soft); color: var(--primary); font-size: 14px; }
+.ro-code-values { display: flex; gap: 28px; flex-wrap: wrap; margin: 10px 0; }
+.ro-code-values span { display: block; font-size: 12px; color: var(--muted); }
+.ro-code-values strong { font-family: Consolas, monospace; font-size: 22px; letter-spacing: 1px; }
+.ro-code .muted { font-size: 12px; }
+.ro-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .ro-table th, .ro-table td { display: table-cell !important; }
+}
+
+/* ===== Vaccine picker (our own list, so it works on phones) ===== */
+.vpick { position: relative; display: block; }
+.vpick input { width: 100%; padding-right: 34px !important; }
+.vpick-arrow { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); width: 30px; height: 30px;
+               border: none; background: transparent; color: var(--muted); font-size: 14px; cursor: pointer; }
+.vpick-list { position: absolute; z-index: 50; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px;
+              list-style: none; background: var(--card, #fff); border: 1px solid var(--border); border-radius: 10px;
+              box-shadow: 0 10px 25px rgba(4, 85, 114, 0.15); max-height: 260px; overflow-y: auto;
+              -webkit-overflow-scrolling: touch; }
+.vpick-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 10px;
+              border-radius: 8px; cursor: pointer; font-size: 14px; color: var(--text); min-height: 44px; }
+.vpick-item span { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.vpick-item:hover, .vpick-item.active { background: var(--primary-soft); }
+.vpick-item.chosen strong { color: var(--primary); }
+.vpick-new { padding: 10px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+
+/* ===== Weekly recap (Home) ===== */
+.recap-card { margin-bottom: 20px; }
+.recap-head { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.recap-head h2 { margin-bottom: 4px; }
+.recap-head .muted { font-size: 13px; }
+.recap-nav { display: flex; gap: 6px; }
+.recap-nav .btn:disabled { background: #f3f4f6; color: #b6bcc4; border-color: var(--border); }
+.recap-new { display: inline-block; margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+             font-weight: 700; background: #3eaf29; color: #fff; vertical-align: middle; }
+/* Picker: name on top, details under it, and never narrower than 240px */
+.vpick-list { min-width: max(100%, 240px); }
+.vpick-item { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; }
+.vpick-item span { white-space: normal; }
+
+/* Phones: the weekly recap becomes a swipeable row of cards, like Spotify Wrapped */
+@media (max-width: 760px) {
+  .recap-card .stories { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; gap: 12px;
+                         padding-bottom: 8px; -webkit-overflow-scrolling: touch; }
+  .recap-card .story { flex: 0 0 82%; scroll-snap-align: start; min-height: 170px; }
+  .recap-card .empty-note, .recap-card .form-msg { flex: 1 0 100%; }
+}
+.recap-swipe { display: none; font-size: 12px; margin-top: 6px; text-align: right; }
+@media (max-width: 760px) { .recap-swipe { display: block; } }
