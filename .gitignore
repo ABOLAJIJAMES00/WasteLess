@@ -1,0 +1,14 @@
+# Database (real clinic data and accounts never go on GitHub)
+*.db
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Secrets and editor files
+.env
+.vscode/
+.idea/
+.DS_Store
