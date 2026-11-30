@@ -2203,68 +2203,49 @@ function attachVaccinePicker(input) {
         : "No doses or discards were recorded that week.", "light", true);
       return;
     }
-    const cards = [];
-
-    // 1. Headline: doses given, and vs the week before
-    let line = `from ${plural(r.vials_opened, "vial")} opened`;
+    // ---- Row 1: the two headline numbers ----
+    let givenLine = `from ${plural(r.vials_opened, "vial")} opened`;
     if (r.prev_doses_given) {
       const diff = r.doses_given - r.prev_doses_given;
-      line += diff === 0 ? ", the same as the week before." : `: ${Math.abs(diff)} ${diff > 0 ? "more" : "fewer"} than the week before.`;
-    } else {
-      line += ".";
+      givenLine += diff === 0 ? ", the same as the week before" : ` · ${Math.abs(diff)} ${diff > 0 ? "more" : "fewer"} than the week before`;
     }
-    cards.push(storyCard(`${r.doses_given.toLocaleString()} doses given`, line, "navy", true));
-
-    // 2. Waste
+    let wasteBig, wasteLine, wasteTone;
     if (r.doses_wasted === 0) {
-      cards.push(storyCard("Zero waste", "Not a single dose was thrown away. That's a perfect week.", "green"));
+      wasteBig = "Zero waste";
+      wasteLine = "Not a single dose was thrown away.";
+      wasteTone = "green";
     } else {
-      let change = "";
+      wasteBig = `${r.wastage_pct}% wasted`;
+      wasteLine = `${plural(r.doses_wasted, "dose")} from opened vials ended in the bin`;
       if (r.prev_wastage_pct != null && r.prev_wastage_pct !== r.wastage_pct) {
-        change = r.wastage_pct < r.prev_wastage_pct
-          ? ` Down from ${r.prev_wastage_pct}% the week before.`
-          : ` Up from ${r.prev_wastage_pct}% the week before.`;
+        const better = r.wastage_pct < r.prev_wastage_pct;
+        wasteLine += ` · <span class="rc-trend ${better ? "up" : "down"}">${better ? "▼ down" : "▲ up"} from ${r.prev_wastage_pct}%</span>`;
       }
-      cards.push(storyCard(`${r.wastage_pct}% wasted`,
-        `${plural(r.doses_wasted, "dose")} from opened vials ended in the bin.${change}`, "teal"));
+      wasteTone = r.prev_wastage_pct != null && r.wastage_pct < r.prev_wastage_pct ? "teal" : "navy";
     }
+    const hero = `
+      <div class="rc-hero">
+        <div class="rc-big rc-navy"><p class="rc-label">Doses given</p><p class="rc-num">${r.doses_given.toLocaleString()}</p><p class="rc-note">${givenLine}</p></div>
+        <div class="rc-big rc-${wasteTone}"><p class="rc-label">Waste</p><p class="rc-num">${wasteBig}</p><p class="rc-note">${wasteLine}</p></div>
+      </div>`;
 
-    // 3. Improving streak
-    if (r.improving_weeks >= 2) {
-      cards.push(storyCard(`${r.improving_weeks} weeks in a row`, "wastage went down every week. Keep it going!", "green"));
-    }
+    // ---- Row 2: highlights, all the same size ----
+    const tiles = [];
+    const tile = (label, value, note, tone = "") => tiles.push(
+      `<div class="rc-tile ${tone}"><p class="rc-label">${label}</p><p class="rc-value">${value}</p><p class="rc-note">${note}</p></div>`);
+    if (r.improving_weeks >= 2) tile("Streak", `${r.improving_weeks} weeks`, "of wastage going down. Keep it going!", "good");
+    if (r.top_vaccine) tile("Top vaccine", escapeHtml(r.top_vaccine), `${plural(r.top_vaccine_doses, "dose")} given`);
+    if (r.busiest_day) tile("Busiest day", WEEKDAY(r.busiest_day), `${plural(r.busiest_day_doses, "dose")} given`);
+    if (r.clinic_days) tile("Zero-waste days", `${r.clean_days} of ${r.clinic_days}`, "vaccination days with no waste", r.clean_days === r.clinic_days ? "good" : "");
+    const highlights = tiles.length ? `<div class="rc-tiles">${tiles.join("")}</div>` : "";
 
-    // 4. Top vaccine
-    if (r.top_vaccine) {
-      cards.push(storyCard(escapeHtml(r.top_vaccine), `was your top vaccine, with ${plural(r.top_vaccine_doses, "dose")} given.`, "light"));
-    }
+    // ---- Row 3: what to work on (only when something was wasted) ----
+    const focus = [];
+    if (r.top_reason) focus.push(`<p><span class="rc-label">Main cause of waste</span><strong>${escapeHtml(r.top_reason)}</strong> <span class="muted">(${r.top_reason_share}% of wasted doses)</span></p>`);
+    if (r.cost != null && r.cost > 0) focus.push(`<p><span class="rc-label">Cost of waste</span><strong>${money(r.cost)}</strong> <span class="muted">worth of vaccine lost${costNote(r.priced_discards, r.vials_discarded)}</span></p>`);
+    const focusRow = focus.length ? `<div class="rc-focus">${focus.join("")}</div>` : "";
 
-    // 5. Busiest day
-    if (r.busiest_day) {
-      cards.push(storyCard(WEEKDAY(r.busiest_day), `was your busiest day: ${plural(r.busiest_day_doses, "dose")} given.`, "navy"));
-    }
-
-    // 6. Top vaccinator
-    if (r.top_vaccinator) {
-      cards.push(storyCard(escapeHtml(r.top_vaccinator), `gave the most doses: ${r.top_vaccinator_doses.toLocaleString()}. Great work!`, "teal"));
-    }
-
-    // 7. Clean days
-    if (r.clinic_days) {
-      cards.push(storyCard(`${r.clean_days} of ${r.clinic_days}`, "vaccination days had zero waste.", "light"));
-    }
-
-    // 8. Why
-    if (r.top_reason) {
-      cards.push(storyCard(escapeHtml(r.top_reason), `caused most of the waste (${r.top_reason_share}% of wasted doses).`, "light"));
-    }
-
-    // 9. Cost, only from recorded prices
-    if (r.cost != null) {
-      cards.push(storyCard(money(r.cost), `worth of vaccine lost${costNote(r.priced_discards, r.vials_discarded)}.`, "navy"));
-    }
-
-    box.innerHTML = cards.join("");
+    box.innerHTML = hero + highlights + focusRow;
   }
 
   older.addEventListener("click", () => { weeksBack += 1; load(); });
