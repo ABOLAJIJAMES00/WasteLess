@@ -45,7 +45,7 @@
           <p class="tagline" id="page-subtitle"></p>
         </div>
         <div class="header-actions">
-          <button class="header-btn icon-btn" id="bell" title="Vials expiring soon" aria-label="Vials expiring soon">
+          <button class="header-btn icon-btn" id="bell" title="Notifications" aria-label="Notifications" aria-haspopup="dialog" aria-expanded="false" aria-controls="notif-panel">
             <!-- Bell icon from Heroicons (MIT licence) -->
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M5.85 3.5a.75.75 0 0 0-1.117-1 9.719 9.719 0 0 0-2.348 4.876.75.75 0 0 0 1.479.248A8.219 8.219 0 0 1 5.85 3.5ZM19.267 2.5a.75.75 0 1 0-1.118 1 8.22 8.22 0 0 1 1.987 4.124.75.75 0 0 0 1.48-.248A9.72 9.72 0 0 0 19.266 2.5Z" />
@@ -53,6 +53,23 @@
             </svg>
             <span class="badge hidden" id="bell-count">0</span>
           </button>
+          <!-- Notification center: opens from the bell (filled by script.js) -->
+          <div class="np-backdrop hidden" id="np-backdrop"></div>
+          <div class="np hidden" id="notif-panel" role="dialog" aria-label="Notifications">
+            <div class="np-head">
+              <div>
+                <h2>Notifications</h2>
+                <p class="muted" id="np-summary"></p>
+              </div>
+              <button type="button" class="np-close" id="np-close" aria-label="Close notifications">✕</button>
+            </div>
+            <div class="np-filters" role="tablist" aria-label="Filter notifications">
+              <button type="button" class="np-filter on" data-filter="all">All</button>
+              <button type="button" class="np-filter" data-filter="vials">Open vials</button>
+              <button type="button" class="np-filter" data-filter="stock">Stock</button>
+            </div>
+            <div class="np-list" id="np-list"></div>
+          </div>
           <button class="header-btn icon-btn" id="logout" title="Log out" aria-label="Log out">
             <!-- Log-out icon from Heroicons (MIT licence) -->
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -62,7 +79,7 @@
         </div>
       </header>
 
-      <!-- Alert banner: shown only when a vial is close to expiring -->
+      <!-- Alerts live in the bell's notification center; this stays hidden -->
       <div class="alert hidden" id="alert-banner"></div>
       <div class="alert hidden" id="error-banner" role="alert"></div>
 
