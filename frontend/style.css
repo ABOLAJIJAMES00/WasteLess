@@ -571,15 +571,36 @@ h2 { font-size: 15px; color: var(--primary); margin-bottom: 14px; }
 .vpick-item { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; }
 .vpick-item span { white-space: normal; }
 
-/* Phones: the weekly recap becomes a swipeable row of cards, like Spotify Wrapped */
+/* Recap layout: 1) two headline numbers  2) equal highlight tiles  3) what to work on */
+.recap-body { display: flex; flex-direction: column; gap: 14px; }
+.rc-hero { display: grid; grid-template-columns: 3fr 2fr; gap: 14px; }
+.rc-big { border-radius: 14px; padding: 22px 24px; color: #fff; }
+.rc-navy  { background: linear-gradient(135deg, #045572, #0a7ea4); }
+.rc-teal  { background: linear-gradient(135deg, #0a7ea4, #14a3a3); }
+.rc-green { background: linear-gradient(135deg, #2f9e1f, #3eaf29); }
+.rc-label { display: block; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; opacity: 0.8; margin: 0 0 6px; }
+.rc-num { font-size: 34px; font-weight: 800; line-height: 1.1; letter-spacing: -0.5px; margin: 0 0 8px; }
+.rc-note { font-size: 13.5px; line-height: 1.45; margin: 0; }
+.rc-trend { font-weight: 700; white-space: nowrap; }
+.rc-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
+.rc-tile { background: var(--primary-soft); border-radius: 12px; padding: 16px 18px; color: var(--primary); }
+.rc-tile .rc-label { color: var(--primary); }
+.rc-value { font-size: 22px; font-weight: 800; line-height: 1.2; margin: 0 0 4px; overflow-wrap: anywhere; }
+.rc-tile .rc-note { color: var(--muted); font-size: 12.5px; }
+.rc-tile.good { background: #e8f6e4; color: #23801a; }
+.rc-tile.good .rc-label { color: #23801a; }
+.rc-focus { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px;
+            border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; }
+.rc-focus p { margin: 0; font-size: 14px; line-height: 1.45; color: var(--text); }
+.rc-focus .rc-label { color: var(--muted); opacity: 1; margin-bottom: 3px; }
+.rc-focus strong { color: var(--primary); }
 @media (max-width: 760px) {
-  .recap-card .stories { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; gap: 12px;
-                         padding-bottom: 8px; -webkit-overflow-scrolling: touch; }
-  .recap-card .story { flex: 0 0 82%; scroll-snap-align: start; min-height: 170px; }
-  .recap-card .empty-note, .recap-card .form-msg { flex: 1 0 100%; }
+  .rc-hero { grid-template-columns: 1fr; }
+  .rc-num { font-size: 28px; }
+  .rc-tiles { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .rc-tile { padding: 14px; }
+  .rc-value { font-size: 18px; }
 }
-.recap-swipe { display: none; font-size: 12px; margin-top: 6px; text-align: right; }
-@media (max-width: 760px) { .recap-swipe { display: block; } }
 
 /* ===== Vaccination days ===== */
 .days-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
