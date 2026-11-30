@@ -354,45 +354,190 @@ document.querySelector("#vial-list").addEventListener("click", async event => {
 });
 
 
-// ================== 7. ALERT BANNER + BELL ==================
-// Stock warnings from GET /api/stock (low stock, batches expiring or expired). Filled in by section 15.
+// ================== 7. NOTIFICATION CENTER (bell) + SUMMARY STRIP ==================
+// Everything that needs attention, in one place: open vials running out, vials past their limit,
+// and stock warnings from GET /api/stock (filled in by section 15). The bell shows how many are new
+// and opens the full list, most urgent first, with a button to deal with each item.
 let stockAlerts = [];
 let vialAlertCount = 0;
+let npFilter = "all";
+let npSignature = "";        // re-draw the list only when the alerts themselves change
+let npSeen = loadSeen();     // alerts already looked at, so the badge only counts new ones
+
+function loadSeen() {
+  try { return new Set(JSON.parse(sessionStorage.getItem("wasteless_seen_alerts") || "[]")); }
+  catch (e) { return new Set(); }
+}
+function saveSeen() {
+  try { sessionStorage.setItem("wasteless_seen_alerts", JSON.stringify([...npSeen])); } catch (e) { /* fine */ }
+}
+
+// How each kind of alert looks and what its button does
+const ALERT_KINDS = {
+  vial_expired:  { group: "vials", level: "red",    title: "Past its time limit",   action: "Go to vial",          page: "vials" },
+  vial_danger:   { group: "vials", level: "red",    title: "Under 1 hour left",     action: "Go to vial",          page: "vials" },
+  vial_warning:  { group: "vials", level: "orange", title: "Running out of time",   action: "Go to vial",          page: "vials" },
+  expired:       { group: "stock", level: "red",    title: "Expired stock",         action: "Remove on Stock page", page: "stock" },
+  expiry_risk:   { group: "stock", level: "orange", title: "Will expire unused",    action: "Open Stock",          page: "stock" },
+  expiring_soon: { group: "stock", level: "amber",  title: "Expiring soon",         action: "Open Stock",          page: "stock" },
+  low_stock:     { group: "stock", level: "blue",   title: "Low stock",             action: "Record a delivery",   page: "stock" },
+};
+const LEVEL_ORDER = { red: 0, orange: 1, amber: 2, blue: 3 };
+
+// One list of everything, most urgent first
+function collectAlerts(alertVials) {
+  const items = [];
+  const expiredVials = vials.filter(v => v.doses_remaining > 0 && v.expiresAt <= Date.now());
+  expiredVials.forEach(v => items.push({
+    key: "vx-" + v.id, kind: "vial_expired", vialId: v.id,
+    html: `<strong>${escapeHtml(v.vial_id)}</strong> still has ${plural(v.doses_remaining, "dose")} but its time limit has passed. Discard it and record the reason.`,
+  }));
+  alertVials.forEach(v => {
+    const danger = v.expiresAt - Date.now() < DANGER_HOURS * 3600000;
+    items.push({
+      key: "v-" + v.id + (danger ? "-d" : "-w"), kind: danger ? "vial_danger" : "vial_warning", vialId: v.id, expiresAt: v.expiresAt,
+      html: `<strong>${escapeHtml(v.vial_id)}</strong>: <span class="np-timer" data-expires="${v.expiresAt}">${formatTime(v.expiresAt - Date.now())}</span> left with ${plural(v.doses_remaining, "dose")}. ${danger ? "Call standby patients now." : "Call walk-ins or standby patients."}`,
+    });
+  });
+  stockAlerts.forEach(a => items.push({ key: "s-" + a.kind + "-" + a.message, kind: a.kind, html: escapeHtml(a.message) }));
+  items.forEach(i => (i.meta = ALERT_KINDS[i.kind] || ALERT_KINDS.expiring_soon));
+  items.sort((a, b) => LEVEL_ORDER[a.meta.level] - LEVEL_ORDER[b.meta.level]);
+  return items;
+}
+
+let npItems = [];
 
 function showAlerts(alertVials) {
   const banner = document.querySelector("#alert-banner");
   const bellCount = document.querySelector("#bell-count");
-  const total = alertVials.length + stockAlerts.length;
   vialAlertCount = alertVials.length;
-  bellCount.textContent = total;
-  bellCount.classList.toggle("hidden", total === 0);
+  npItems = collectAlerts(alertVials);
+  const unseen = npItems.filter(i => !npSeen.has(i.key)).length;
+
+  bellCount.textContent = unseen;
+  bellCount.classList.toggle("hidden", unseen === 0);
+  document.querySelector("#bell").setAttribute("aria-label",
+    npItems.length ? `Notifications: ${npItems.length}, ${unseen} new` : "Notifications: none");
 
   // Red number on the mobile "Vials" tab (open vials only)
   const tabBadge = document.querySelector("#tab-badge");
-  tabBadge.textContent = alertVials.length;
-  tabBadge.classList.toggle("hidden", alertVials.length === 0);
+  const vialCount = npItems.filter(i => i.meta.group === "vials").length;
+  tabBadge.textContent = vialCount;
+  tabBadge.classList.toggle("hidden", vialCount === 0);
 
-  if (total === 0) {
-    banner.classList.add("hidden");
-    return;
-  }
+  // No banner at the top any more: the bell (with its red number) is the one place for alerts
+  banner.classList.add("hidden");
 
-  const parts = [];
-  if (alertVials.length) {
-    const lines = alertVials.map(v =>
-      `<strong>${escapeHtml(v.vial_id)}</strong> expires in ${formatTime(v.expiresAt - Date.now())} with ${plural(v.doses_remaining, "dose")} left`
-    );
-    parts.push(lines.join(" · ") + ". Call walk-ins or standby patients.");
+  // The panel: redraw when the list changes, otherwise just tick the countdowns
+  const signature = npItems.map(i => i.key).join("|") + "#" + npFilter;
+  if (signature !== npSignature) {
+    npSignature = signature;
+    renderPanel();
+  } else {
+    document.querySelectorAll("#np-list .np-timer").forEach(t => {
+      t.textContent = formatTime(Number(t.dataset.expires) - Date.now());
+    });
   }
-  stockAlerts.forEach(a => parts.push(escapeHtml(a.message)));
-  banner.innerHTML = ICONS.warning + "<span>" + parts.join("<br>") + "</span>";
-  banner.classList.remove("hidden");
 }
 
-// Clicking the bell opens the Open Vials page
-document.querySelector("#bell").addEventListener("click", () => {
-  // Open vials first; if only stock needs attention, go to Stock
-  showPage(vialAlertCount === 0 && stockAlerts.length && PAGES.stock ? "stock" : "vials");
+function renderPanel() {
+  const list = document.querySelector("#np-list");
+  const summary = document.querySelector("#np-summary");
+  const counts = { all: npItems.length, vials: 0, stock: 0 };
+  npItems.forEach(i => counts[i.meta.group]++);
+  document.querySelectorAll(".np-filter").forEach(b => {
+    const name = { all: "All", vials: "Open vials", stock: "Stock" }[b.dataset.filter];
+    b.textContent = counts[b.dataset.filter] ? `${name} (${counts[b.dataset.filter]})` : name;
+    b.classList.toggle("on", b.dataset.filter === npFilter);
+  });
+  summary.textContent = npItems.length === 0 ? "Nothing needs attention right now."
+    : `${plural(npItems.length, "thing")} to check, most urgent first.`;
+
+  const shown = npItems.filter(i => npFilter === "all" || i.meta.group === npFilter);
+  if (shown.length === 0) {
+    list.innerHTML = `<div class="np-empty">${ICONS.done}<p>${npItems.length ? "Nothing here." : "All clear. Alerts about vials running out and stock problems will show up here."}</p></div>`;
+    return;
+  }
+  list.innerHTML = shown.map((i, n) => `
+    <div class="np-item np-${i.meta.level}">
+      <span class="np-dot" aria-hidden="true"></span>
+      <div class="np-body">
+        <p class="np-title">${i.meta.title}${npSeen.has(i.key) ? "" : ' <span class="np-new">New</span>'}</p>
+        <p class="np-text">${i.html}</p>
+        <button type="button" class="np-action" data-n="${npItems.indexOf(i)}">${i.meta.action} →</button>
+      </div>
+    </div>`).join("");
+}
+
+function openPanel() {
+  const panel = document.querySelector("#notif-panel");
+  panel.classList.remove("hidden");
+  document.querySelector("#np-backdrop").classList.remove("hidden");
+  document.querySelector("#bell").setAttribute("aria-expanded", "true");
+  npSignature = "";      // draw fresh, with "New" tags
+  showAlerts(vials.filter(v => {
+    const left = v.expiresAt - Date.now();
+    return v.doses_remaining > 0 && left > 0 && (left < WARNING_HOURS * 3600000 || v.status === "expiring_soon_fill_queue");
+  }));
+  // Opening the panel counts as having seen everything in it (the "New" tags stay until it closes)
+  npItems.forEach(i => npSeen.add(i.key));
+  saveSeen();
+  document.querySelector("#bell-count").classList.add("hidden");
+  document.querySelector("#np-close").focus();
+}
+
+function closePanel() {
+  document.querySelector("#notif-panel").classList.add("hidden");
+  document.querySelector("#np-backdrop").classList.add("hidden");
+  document.querySelector("#bell").setAttribute("aria-expanded", "false");
+  npSignature = "";
+}
+
+document.querySelector("#bell").addEventListener("click", event => {
+  event.stopPropagation();
+  document.querySelector("#notif-panel").classList.contains("hidden") ? openPanel() : closePanel();
+});
+document.querySelector("#np-close").addEventListener("click", closePanel);
+document.querySelector("#np-backdrop").addEventListener("click", closePanel);
+document.addEventListener("keydown", event => { if (event.key === "Escape") closePanel(); });
+document.addEventListener("click", event => {
+  const panel = document.querySelector("#notif-panel");
+  if (!panel.classList.contains("hidden") && !panel.contains(event.target) && !event.target.closest("#strip-view")) closePanel();
+});
+document.querySelector("#alert-banner").addEventListener("click", event => {
+  if (event.target.closest("#strip-view")) { event.stopPropagation(); openPanel(); }
+});
+document.querySelector(".np-filters").addEventListener("click", event => {
+  const button = event.target.closest(".np-filter");
+  if (!button) return;
+  event.stopPropagation();
+  npFilter = button.dataset.filter;
+  npSignature = "";
+  renderPanel();
+});
+document.querySelector("#np-list").addEventListener("click", event => {
+  const button = event.target.closest(".np-action");
+  if (!button) return;
+  const item = npItems[Number(button.dataset.n)];
+  closePanel();
+  if (!item) return;
+  const page = item.meta.page === "stock" && !PAGES.stock ? "vials" : item.meta.page;
+  showPage(page);
+  // Bring the right thing into view
+  let target = null;
+  if (item.vialId != null) {
+    const index = vials.findIndex(v => v.id === item.vialId);
+    target = index >= 0 ? document.querySelectorAll("#vial-list .vial")[index] : null;
+  } else if (item.kind === "low_stock") {
+    target = document.querySelector("#stock-form");
+  } else {
+    target = document.querySelector("#st-list");
+  }
+  if (target) {
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.add("flash");
+    setTimeout(() => target.classList.remove("flash"), 1600);
+  }
 });
 
 
