@@ -613,3 +613,63 @@ h2 { font-size: 15px; color: var(--primary); margin-bottom: 14px; }
   .days-add { grid-template-columns: 1fr auto; }
 }
 #demo-clear { white-space: nowrap; }
+
+/* ===== Notification center ===== */
+.header-actions { position: relative; }
+.np { position: absolute; top: 54px; right: 0; z-index: 60; width: 420px; max-height: min(70vh, 640px);
+      display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; box-shadow: 0 18px 45px rgba(4, 85, 114, 0.18); overflow: hidden; }
+.np-backdrop { display: none; }
+.np-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 16px 18px 8px; }
+.np-head h2 { font-size: 17px; color: var(--primary); margin: 0 0 2px; }
+.np-head .muted { font-size: 12.5px; }
+.np-close { border: none; background: transparent; font-size: 16px; color: var(--muted); cursor: pointer;
+            width: 34px; height: 34px; border-radius: 50%; }
+.np-close:hover { background: var(--primary-soft); color: var(--primary); }
+.np-filters { display: flex; gap: 6px; padding: 4px 18px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.np-filter { border: 1px solid var(--border); background: #fff; color: var(--muted); font-size: 12.5px; font-weight: 600;
+             border-radius: 999px; padding: 6px 12px; cursor: pointer; }
+.np-filter.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.np-list { overflow-y: auto; padding: 6px 0; -webkit-overflow-scrolling: touch; }
+.np-item { display: flex; gap: 12px; padding: 12px 18px; border-bottom: 1px solid #eef2f5; }
+.np-item:last-child { border-bottom: none; }
+.np-dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; }
+.np-red .np-dot { background: var(--red); }
+.np-orange .np-dot { background: #ea580c; }
+.np-amber .np-dot { background: #d97706; }
+.np-blue .np-dot { background: var(--primary-light); }
+.np-body { min-width: 0; }
+.np-title { font-size: 13px; font-weight: 700; margin: 0 0 3px; }
+.np-red .np-title { color: #b91c1c; }
+.np-orange .np-title { color: #c2410c; }
+.np-amber .np-title { color: #b45309; }
+.np-blue .np-title { color: var(--primary); }
+.np-new { display: inline-block; margin-left: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
+          background: #3eaf29; color: #fff; vertical-align: 1px; }
+.np-text { font-size: 13.5px; line-height: 1.45; color: var(--text); margin: 0 0 6px; }
+.np-timer { font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.np-action { border: none; background: transparent; padding: 0; color: var(--primary); font-size: 13px;
+             font-weight: 700; cursor: pointer; }
+.np-action:hover { text-decoration: underline; }
+.np-empty { padding: 30px 24px; text-align: center; color: var(--muted); font-size: 14px; }
+.np-empty svg { width: 34px; height: 34px; color: #3eaf29; margin-bottom: 8px; }
+
+/* The summary strip that replaced the long red banner */
+.alert-strip { align-items: center; }
+.alert-strip > span { flex: 1; }
+.alert-strip.calm { background: #fffbeb; border-left-color: #d97706; color: #92400e; }
+.strip-view { border: 1px solid currentColor; background: transparent; color: inherit; font-weight: 700;
+              font-size: 13px; border-radius: 999px; padding: 6px 14px; cursor: pointer; white-space: nowrap; }
+.strip-view:hover { background: rgba(255, 255, 255, 0.6); }
+
+/* Briefly highlight what a notification pointed to */
+.flash { animation: flash 1.6s ease; }
+@keyframes flash { 0%, 100% { box-shadow: none; } 25%, 60% { box-shadow: 0 0 0 4px rgba(62, 175, 41, 0.45); } }
+
+/* Phones: the notification center slides up as a full sheet */
+@media (max-width: 760px) {
+  .np { position: fixed; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 85vh;
+        border-radius: 18px 18px 0 0; }
+  .np-backdrop:not(.hidden) { display: block; position: fixed; inset: 0; z-index: 55; background: rgba(15, 23, 42, 0.35); }
+  .alert-strip { flex-wrap: wrap; }
+}
